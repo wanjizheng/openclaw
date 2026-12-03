@@ -1,5 +1,6 @@
 import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createVoiceCallBaseConfig } from "../test-fixtures.js";
 import {
   CallRecordSchema,
   type CallRecord,
@@ -82,6 +83,7 @@ function dial<T extends object>(config: T, name = "twilio", providerCallId = "pr
   const ctx = {
     ...createContext(),
     config: {
+      ...createVoiceCallBaseConfig(),
       maxConcurrentCalls: 3,
       outbound: { defaultMode: "conversation" },
       fromNumber: "+14155550100",
