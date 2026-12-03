@@ -374,13 +374,16 @@ def validate_runtime(plan, receipt):
                 or record.get("origin") != cli_record["origin"]
                 or record.get("installed") is not True or record.get("enabled") is not True):
             raise ReleaseError(f"Gateway {role} metadata differs from the reviewed CLI installation.")
-    status = json.loads(cli(plan, "status", "--json", capture=True))
+    status = json.loads(cli(plan, "gateway", "status", "--json", capture=True))
     health = json.loads(cli(plan, "gateway", "call", "health", "--json", capture=True))
     if health.get("ok") is not True:
         raise ReleaseError("Gateway RPC health failed.")
-    version = ((status.get("gateway") or {}).get("self") or {}).get("version")
-    if version != receipt["version"]:
+    rpc = status.get("rpc") or {}
+    server = rpc.get("server") or {}
+    if rpc.get("ok") is not True or server.get("version") != receipt["version"]:
         raise ReleaseError("Running Gateway version absent or differs from receipt.")
+    if build.get("buildId") and server.get("buildId") != build["buildId"]:
+        raise ReleaseError("Running Gateway build ID differs from installed core.")
 
 def await_runtime(plan, receipt, *, clock=time.monotonic, wait=time.sleep):
     # Slow hosts can need several minutes for admission and plugin workers.

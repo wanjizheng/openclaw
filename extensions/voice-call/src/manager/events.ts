@@ -320,7 +320,7 @@ async function processEventInQueue(
       }
       initialMessage = resolveInboundGreeting(
         from,
-        effectiveConfig.inboundGreeting,
+        effectiveConfig.inboundGreeting || undefined,
         contacts,
       ).greeting;
     }

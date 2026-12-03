@@ -404,7 +404,7 @@ class ReleaseTests(unittest.TestCase):
         version, head = "2026.10.3", "a" * 40
         core = Path(plan["prefix"]) / "lib/node_modules/openclaw"
         OWNER.write_json(core / "package.json", {"name": "openclaw", "version": version})
-        OWNER.write_json(core / "dist/build-info.json", {"version": version, "commit": head})
+        OWNER.write_json(core / "dist/build-info.json", {"version": version, "commit": head, "buildId": "reviewed-build"})
         receipt = {"version": version, "head": head, "artifacts": {"core": {"files": {
             "openclaw.mjs": OWNER.digest(core / "openclaw.mjs"),
             "dist/build-info.json": OWNER.digest(core / "dist/build-info.json")}}}}
@@ -428,7 +428,7 @@ class ReleaseTests(unittest.TestCase):
                  "enabled": r["enabled"], "state": "enabled", "runtime": {"state": "active"}}
                 for r in records]
 
-    def runtime_cli(self, records, gateway_records=None):
+    def runtime_cli(self, records, gateway_records=None, build_id="reviewed-build"):
         def query(_plan, *args, **_options):
             if args == ("--version",):
                 return "OpenClaw 2026.10.3"
@@ -438,8 +438,8 @@ class ReleaseTests(unittest.TestCase):
                 return json.dumps({"plugins": records})
             if args[:3] == ("gateway", "call", "plugins.list"):
                 return json.dumps({"plugins": self.projected_gateway_records(records) if gateway_records is None else gateway_records})
-            if args[:1] == ("status",):
-                return '{"gateway":{"self":{"version":"2026.10.3"}}}'
+            if args[:2] == ("gateway", "status"):
+                return json.dumps({"rpc": {"ok": True, "server": {"version": "2026.10.3", "buildId": build_id}}})
             if args[:3] == ("gateway", "call", "health"):
                 return '{"ok":true}'
             raise AssertionError(args)
@@ -467,6 +467,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(all("packageName" not in r for r in records))
         with patch.object(OWNER, "cli", side_effect=self.runtime_cli(records, gateway)), patch.object(OWNER, "service"):
             OWNER.validate_runtime(plan, receipt)
+        with patch.object(OWNER, "cli", side_effect=self.runtime_cli(records, gateway, build_id="stale-build")), \
+             patch.object(OWNER, "service"):
+            with self.assertRaisesRegex(OWNER.ReleaseError, "Running Gateway build ID differs"):
+                OWNER.validate_runtime(plan, receipt)
 
     def test_gateway_metadata_mismatches_refused_for_each_plugin(self):
         plan, receipt, records = self.runtime_fixture()
