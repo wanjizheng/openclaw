@@ -257,3 +257,32 @@ it("retains deferred migration inputs until the final cleanup write with the lat
     cfg: ctx.cfg,
   });
 });
+
+it.each([false, true])(
+  "passes only issued migration authority (authorized=%s)",
+  async (authorized) => {
+    const authorizedDestructivePaths = [["channels", "legacy.name"]];
+    const cfg = { gateway: { mode: "local" as const } };
+    ctx = createDoctorHealthFlowContext({
+      cfg,
+      cfgForPersistence: {},
+      configResult: {
+        shouldWriteConfig: true,
+        ...(authorized ? { allowConfigSizeDropOnWrite: true, authorizedDestructivePaths } : {}),
+      },
+      env: {
+        OPENCLAW_UPDATE_IN_PROGRESS: "1",
+        OPENCLAW_UPDATE_PARENT_SUPPORTS_DOCTOR_CONFIG_WRITE: "1",
+      },
+    });
+    await runWriteConfigHealth(ctx, deferRepairs);
+    expect(mocks.replaceConfigFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        writeOptions: expect.objectContaining({
+          allowConfigSizeDrop: authorized,
+          authorizedDestructivePaths: authorized ? authorizedDestructivePaths : [],
+        }),
+      }),
+    );
+  },
+);

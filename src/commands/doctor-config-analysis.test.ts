@@ -144,14 +144,20 @@ describe("doctor config analysis helpers", () => {
       { hooks: { mappings: [{ id: "example", unexpected: true }] } },
       { hooks: { mappings: [{ id: "example" }] } },
       "hooks.mappings[0].unexpected",
+      ["hooks", "mappings", 0, "unexpected"],
     ],
     [
       { agents: { defaults: { $include: "./agent-defaults.json5" } }, unexpected: true },
       { agents: { defaults: { $include: "./agent-defaults.json5" } } },
       "unexpected",
+      ["unexpected"],
     ],
-  ])("strips unknown keys but preserves include syntax in %j", (input, config, removed) => {
-    expect(stripUnknownConfigKeys(input as never)).toEqual({ config, removed: [removed] });
+  ])("strips unknown keys but preserves include syntax in %j", (input, config, removed, path) => {
+    expect(stripUnknownConfigKeys(input as never)).toEqual({
+      config,
+      removed: [removed],
+      removedPaths: [path],
+    });
   });
 
   it.each(["personal", "corporate"])(
@@ -163,6 +169,7 @@ describe("doctor config analysis helpers", () => {
       expect(stripUnknownConfigKeys(input)).toEqual({
         config: { security, tools },
         removed: ["security.preset"],
+        removedPaths: [["security", "preset"]],
       });
     },
   );

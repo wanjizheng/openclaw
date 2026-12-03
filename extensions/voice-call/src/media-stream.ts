@@ -11,6 +11,7 @@ import type {
 import {
   createTalkSessionController,
   recordTalkObservabilityEvent,
+  type TalkEvent,
   type TalkEventInput,
   type TalkSessionController,
 } from "openclaw/plugin-sdk/realtime-voice";
@@ -44,6 +45,7 @@ export interface MediaStreamConfig {
   onTranscriptionReady?: (callId: string, streamSid: string) => void;
   onSpeechStart?: (callId: string, streamSid: string) => void;
   onDisconnect?: (callId: string, streamSid: string) => void;
+  onTalkEvent?: (callId: string, streamSid: string, event: TalkEvent) => void;
 }
 
 interface StreamSession {
@@ -369,7 +371,10 @@ export class MediaStreamHandler {
           turnIdPrefix: `${streamSid}:turn`,
         },
         {
-          onEvent: recordTalkObservabilityEvent,
+          onEvent: (event) => {
+            recordTalkObservabilityEvent(event);
+            this.config.onTalkEvent?.(callSid, streamSid, event);
+          },
         },
       ),
     };

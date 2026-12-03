@@ -4,6 +4,7 @@ import {
   createTestPluginApi,
   createTestPluginServiceScheduler,
 } from "openclaw/plugin-sdk/plugin-test-api";
+import { createPluginRuntimeMock } from "openclaw/plugin-sdk/plugin-test-runtime";
 import { vi } from "vitest";
 import type { OpenClawPluginApi } from "./api.js";
 import plugin from "./index.js";
@@ -63,9 +64,9 @@ export function registerVoiceCall(
       version: "0",
       registrationMode: params.registrationMode ?? "full",
       pluginConfig: params.config ?? { provider: "mock" },
-      runtime: {
+      runtime: createPluginRuntimeMock({
         tts: { textToSpeechTelephony: vi.fn() },
-      } as unknown as OpenClawPluginApi["runtime"],
+      }),
       logger: params.logger ?? createVoiceCallLogger(),
       registerGatewayMethod: (method, handler, options) => {
         methods.set(method, handler);

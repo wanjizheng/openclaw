@@ -663,7 +663,10 @@ it.each([false, true])(
       return { text, deliveredEarly: early };
     });
     await internals(server).handleInboundResponse(call.callId, "private user speech");
-    expect(mocks.generate.mock.calls[0]?.[0]).toMatchObject({ agentId: "support" });
+    expect(mocks.generate.mock.calls[0]?.[0]).toMatchObject({
+      agentId: "support",
+      from: early ? call.from : call.to,
+    });
     if (!early) {
       expect(mocks.generate.mock.calls[0]?.[0]).toMatchObject({ voiceConfig: { agentId: "top" } });
     }
@@ -770,3 +773,30 @@ it("suppresses outbound greeting barge-in until the initial message finishes", a
     expect(respond).toHaveBeenCalledExactlyOnceWith(call.callId, "hello after greeting"),
   );
 });
+
+it.each([
+  { hybrid: false, user: "bye", reply: "Goodbye", end: false },
+  { hybrid: true, user: "hello", reply: "[END_CALL] Goodbye", end: true },
+  { hybrid: true, user: "bye", reply: "Goodbye", end: true },
+  { hybrid: true, user: "hello", reply: "Goodbye", end: false },
+])(
+  "queues the final hybrid audio before hangup ($hybrid/$user/$reply)",
+  async ({ hybrid, user, reply: spokenReply, end }) => {
+    const call = callRecord();
+    const speak = vi.fn(async () => ({ success: true }));
+    const { server } = fixture(
+      { provider: "twilio", streaming: { enabled: hybrid, hybridMode: hybrid } },
+      provider,
+      [call],
+      { getCall: (id) => (id === call.callId ? call : undefined), speak },
+      true,
+    );
+    mocks.generate.mockResolvedValueOnce({ text: spokenReply, deliveredEarly: false });
+    await internals(server).handleInboundResponse(call.callId, user);
+    expect(speak).toHaveBeenCalledExactlyOnceWith(call.callId, "Goodbye", {
+      ...(end ? { endCall: true } : {}),
+      listenAfterPlayback: !end,
+      isCurrent: expect.any(Function),
+    });
+  },
+);

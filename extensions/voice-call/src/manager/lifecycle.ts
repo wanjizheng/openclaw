@@ -13,6 +13,8 @@ export async function finalizeCall(params: {
     CallManagerContext,
     | "activeCalls"
     | "onCallUpdated"
+    | "beforeCallFinalized"
+    | "onCallEnded"
     | "providerCallIdMap"
     | "storePath"
     | "stateRuntime"
@@ -35,6 +37,8 @@ export async function finalizeCall(params: {
     next.endedAt = params.endedAt ?? Date.now();
     next.endReason = endReason;
     transitionState(next, endReason);
+    // Failed intent admission leaves the call nonterminal and recoverable.
+    await ctx.beforeCallFinalized?.(copyCallRecord(next));
     await persistCallRecord(ctx.storePath, next, ctx.stateRuntime);
     Object.assign(call, next);
     log.info(
@@ -60,4 +64,10 @@ export async function finalizeCall(params: {
     ctx.providerCallIdMap.delete(call.providerCallId);
   }
   void ctx.onCallUpdated?.(call);
+  try {
+    await ctx.onCallEnded?.(copyCallRecord(call));
+  } catch (error) {
+    log.warn("[voice-call] Terminal cleanup/report admission remains pending: " + String(error));
+    throw error;
+  }
 }

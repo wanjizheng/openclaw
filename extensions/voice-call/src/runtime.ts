@@ -14,6 +14,7 @@ import {
 import { normalizeAgentId } from "openclaw/plugin-sdk/routing";
 import type { OpenClawPluginApi } from "../api.js";
 import { buildCallBriefInstructions } from "./call-brief.js";
+import { createCallCleanup } from "./call-cleanup.js";
 import { createCallDeliveryRuntime } from "./call-delivery-runtime.js";
 import type { VoiceCallConfig } from "./config.js";
 import {
@@ -23,7 +24,8 @@ import {
   resolveVoiceCallStreamExposurePaths,
   resolveTwilioAuthToken,
 } from "./config.js";
-import { CallManager } from "./manager.js";
+import { CallManager, resolveVoiceCallStoreBase } from "./manager.js";
+import { buildOnCallEndedHandler } from "./post-call-pipeline.js";
 import type { VoiceCallProvider } from "./providers/base.js";
 import type { TwilioProvider } from "./providers/twilio.js";
 import { buildRealtimeVoiceInstructions } from "./realtime-agent-context.js";
@@ -109,6 +111,8 @@ async function resolveProvider(config: VoiceCallConfig): Promise<VoiceCallProvid
           publicUrl: config.publicUrl,
           skipVerification: config.skipSignatureVerification,
           streamPath: config.streaming?.enabled ? config.streaming.streamPath : undefined,
+          hybridMode: config.streaming.hybridMode,
+          crPath: config.streaming.crPath,
           webhookSecurity: config.webhookSecurity,
         },
       );
@@ -194,6 +198,8 @@ export async function createVoiceCallRuntime(params: {
   config: VoiceCallConfig;
   coreConfig: OpenClawConfig;
   agentRuntime: OpenClawPluginApi["runtime"]["agent"];
+  outboundRuntime?: OpenClawPluginApi["runtime"]["channel"]["outbound"];
+  isCurrent?: () => boolean;
   stateRuntime?: VoiceCallStateRuntime["state"];
   ttsRuntime?: TelephonyTtsRuntime;
   logger?: PluginLogger;
@@ -225,10 +231,39 @@ export async function createVoiceCallRuntime(params: {
   }
 
   const provider = await resolveProvider(config);
+  if (provider.name === "twilio") {
+    // SAFETY: resolveProvider constructs TwilioProvider for the twilio discriminator checked above.
+    (provider as TwilioProvider).setLifecycleGuard(
+      () => !params.scheduler.signal.aborted && (params.isCurrent?.() ?? true),
+    );
+  }
   if (stateRuntime) {
     setVoiceCallStateRuntime({ state: stateRuntime });
   }
-  const manager = new CallManager(config, undefined, cfg.session, stateRuntime);
+  const manager = new CallManager(config, undefined, cfg.session, stateRuntime, (agentId) =>
+    agentRuntime.resolveAgentWorkspaceDir(cfg, agentId),
+  );
+  const cleanup = createCallCleanup({
+    stateRuntime,
+    storePath: resolveVoiceCallStoreBase(config),
+    agentRuntime,
+    coreConfig: cfg,
+    logger: log,
+    scheduler: params.scheduler,
+  });
+  manager.setBeforeCallFinalized(cleanup.prepare);
+  manager.setOnCallEnded(
+    buildOnCallEndedHandler({
+      scheduler: params.scheduler,
+      cleanup,
+      config,
+      coreConfig: cfg,
+      agentRuntime,
+      outboundRuntime: params.outboundRuntime,
+      logger: log,
+      isCurrent: params.isCurrent ?? (() => !params.scheduler.signal.aborted),
+    }),
+  );
   const realtimeVoiceRuntime = config.realtime.enabled
     ? await import("./realtime-voice.runtime.js")
     : null;
@@ -429,6 +464,7 @@ export async function createVoiceCallRuntime(params: {
         () => webhookServer.stop(),
         () => delivery?.stop(),
         () => manager.stop(),
+        () => cleanup.stop(),
       ]) {
         try {
           await step();
@@ -443,13 +479,10 @@ export async function createVoiceCallRuntime(params: {
     return stopPromise;
   };
 
-  const localUrl = await webhookServer.start();
-
-  // Wrap remaining initialization in try/catch so the webhook server is
-  // properly stopped if any subsequent step fails.  Without this, the server
-  // keeps the port bound while the runtime promise rejects, causing
-  // EADDRINUSE on the next attempt.  See: #32387
+  // Replay cleanup before new webhook admission, and unwind every provisioned owner on failure.
   try {
+    await cleanup.start();
+    const localUrl = await webhookServer.start();
     // Determine public URL - priority: config.publicUrl > tunnel > legacy tailscale
     let publicUrl: string | null = config.publicUrl ?? null;
 

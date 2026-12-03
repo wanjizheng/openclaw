@@ -363,7 +363,11 @@ export async function runWriteConfigHealth(
               : {}),
             expectedConfigPath: path,
             auditOrigin: "doctor",
-            allowConfigSizeDrop: ctx.configResult.shouldWriteConfig === true || updateDoctorRun,
+            allowConfigSizeDrop:
+              configResultWritePending && ctx.configResult.allowConfigSizeDropOnWrite === true,
+            authorizedDestructivePaths: configResultWritePending
+              ? (ctx.configResult.authorizedDestructivePaths ?? [])
+              : [],
             skipPluginValidation:
               ctx.configResult.skipPluginValidationOnWrite === true || updateDoctorRun,
             ...(ctx.configResult.explicitSetPaths

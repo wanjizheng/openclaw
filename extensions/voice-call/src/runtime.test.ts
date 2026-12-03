@@ -21,6 +21,11 @@ const mocks = vi.hoisted(() => ({
   managerInitialize: vi.fn<(provider: VoiceCallProvider, webhookUrl: string) => Promise<void>>(),
   carrierRequest: vi.fn<typeof guardedJsonApiRequest>(),
   managerStop: vi.fn(),
+  managerSetOnCallEnded: vi.fn(),
+  managerSetBeforeCallFinalized: vi.fn(),
+  cleanupPrepare: vi.fn(),
+  cleanupStart: vi.fn<() => Promise<void>>(),
+  cleanupStop: vi.fn<() => Promise<void>>(),
   managerGetCall: vi.fn(),
   webhookStart: vi.fn(),
   webhookStop: vi.fn(),
@@ -47,11 +52,24 @@ vi.mock("./providers/shared/guarded-json-api.js", async (importOriginal) => ({
   guardedJsonApiRequest: mocks.carrierRequest,
 }));
 
+vi.mock("./call-cleanup.js", () => ({
+  createCallCleanup: () => ({
+    prepare: mocks.cleanupPrepare,
+    enqueue: vi.fn(),
+    run: vi.fn(),
+    start: mocks.cleanupStart,
+    stop: mocks.cleanupStop,
+  }),
+}));
+
 vi.mock("./manager.js", () => ({
+  resolveVoiceCallStoreBase: () => "/synthetic/voice-calls",
   CallManager: class {
     initialize = mocks.managerInitialize;
     stop = mocks.managerStop;
     getCall = mocks.managerGetCall;
+    setOnCallEnded = mocks.managerSetOnCallEnded;
+    setBeforeCallFinalized = mocks.managerSetBeforeCallFinalized;
   },
 }));
 
@@ -194,8 +212,40 @@ async function startConsult(
 }
 
 describe("createVoiceCallRuntime lifecycle", () => {
+  it("replays cleanup before webhook admission and drains its owner after manager settlement", async () => {
+    const runtime = await createVoiceCallRuntime({
+      scheduler: createTestPluginServiceScheduler(),
+      config: createBaseConfig(),
+      coreConfig: {},
+      agentRuntime: {} as never,
+    });
+    expect(mocks.managerSetBeforeCallFinalized).toHaveBeenCalledWith(mocks.cleanupPrepare);
+    expect(mocks.cleanupStart.mock.invocationCallOrder[0]!).toBeLessThan(
+      mocks.webhookStart.mock.invocationCallOrder[0]!,
+    );
+    await runtime.stop();
+    expect(mocks.cleanupStop.mock.invocationCallOrder[0]!).toBeGreaterThan(
+      mocks.managerStop.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("does not admit webhook work when durable cleanup replay fails", async () => {
+    mocks.cleanupStart.mockRejectedValueOnce(new Error("cleanup state unavailable"));
+    await expect(
+      createVoiceCallRuntime({
+        scheduler: createTestPluginServiceScheduler(),
+        config: createBaseConfig(),
+        coreConfig: {},
+        agentRuntime: {} as never,
+      }),
+    ).rejects.toThrow("cleanup state unavailable");
+    expect(mocks.webhookStart).not.toHaveBeenCalled();
+    expect(mocks.cleanupStop).toHaveBeenCalledOnce();
+  });
   beforeEach(() => {
     vi.resetAllMocks();
+    mocks.cleanupStart.mockResolvedValue(undefined);
+    mocks.cleanupStop.mockResolvedValue(undefined);
     mocks.webhookStart.mockResolvedValue("http://127.0.0.1:3334/voice/webhook");
     mocks.webhookGetRealtimeHandler.mockReturnValue({
       setPublicUrl: mocks.realtimeHandlerSetPublicUrl,

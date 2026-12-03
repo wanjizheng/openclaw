@@ -2925,7 +2925,7 @@ describe("doctor health contributions", () => {
         baseHash: "committed-revision",
         writeOptions: expect.objectContaining({
           expectedConfigPath: ctx.configPath,
-          allowConfigSizeDrop: true,
+          allowConfigSizeDrop: false,
           preservedLegacyRootKeys: ["defaultModel"],
           skipPluginValidation: true,
         }),
@@ -3028,7 +3028,7 @@ describe("doctor health contributions", () => {
         expect.objectContaining({
           writeOptions: expect.objectContaining({
             auditOrigin: "doctor",
-            allowConfigSizeDrop: true,
+            allowConfigSizeDrop: false,
             skipPluginValidation: true,
             lastTouchedVersionOverride: "2026.5.16-beta.4",
           }),

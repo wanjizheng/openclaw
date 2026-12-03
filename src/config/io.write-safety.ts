@@ -12,6 +12,7 @@ import { decodeUtf8Input } from "../infra/utf8-input.js";
 import { isPathInside } from "../security/scan-paths.js";
 import { isRecord } from "../utils.js";
 import { hashConfigIncludeRaw } from "./includes.js";
+import { collectUnauthorizedDestructivePathsForWrite } from "./io.destructive-paths.js";
 import { stampConfigWriteMetadata } from "./io.meta.js";
 import { hashConfigRaw, parseConfigJson5 } from "./io.read-helpers.js";
 import type { NormalizedConfigIoDeps } from "./io.read.types.js";
@@ -568,7 +569,39 @@ export function resolveConfigStatMetadata(stat: fs.Stats | null): {
   };
 }
 
-export function resolveConfigWriteSuspiciousReasons(params: {
+export function resolveConfigWriteReasons(params: {
+  write: {
+    snapshot: Pick<ConfigFileSnapshot, "exists" | "parsed" | "readError">;
+    output: OpenClawConfig;
+    options: ConfigWriteOptions;
+    env: NodeJS.ProcessEnv;
+  };
+  sizeBaselineBytes: number | null;
+  nextBytes: number | null;
+  hasMetaBefore: boolean;
+  gatewayModeBefore: string | null;
+  gatewayModeAfter: string | null;
+}): { suspiciousReasons: string[]; blockingReasons: string[] } {
+  const { snapshot, output, options, env } = params.write;
+  const suspiciousReasons = resolveConfigWriteSuspiciousReasons({
+    ...params,
+    existsBefore: snapshot.exists,
+    unreadableBefore: snapshot.readError != null,
+  });
+  const unauthorizedPaths = options.allowConfigSizeDrop
+    ? collectUnauthorizedDestructivePathsForWrite(snapshot, output, options, env)
+    : [];
+  return {
+    suspiciousReasons,
+    blockingReasons: resolveConfigWriteBlockingReasons(
+      suspiciousReasons,
+      options,
+      unauthorizedPaths,
+    ),
+  };
+}
+
+function resolveConfigWriteSuspiciousReasons(params: {
   existsBefore: boolean;
   unreadableBefore: boolean;
   sizeBaselineBytes: number | null;
@@ -601,16 +634,27 @@ export function resolveConfigWriteSuspiciousReasons(params: {
   return reasons;
 }
 
-export function resolveConfigWriteBlockingReasons(
+function resolveConfigWriteBlockingReasons(
   suspicious: string[],
-  options: Pick<ConfigWriteOptions, "allowConfigSizeDrop"> = {},
+  options: Pick<ConfigWriteOptions, "allowConfigSizeDrop" | "authorizedDestructivePaths"> = {},
+  unauthorizedDestructivePaths: readonly string[] = [],
 ): string[] {
-  return suspicious.filter(
+  const blocked = suspicious.filter(
     (reason) =>
       reason === "unreadable-config-before-write" ||
       (reason.startsWith("size-drop:") && options.allowConfigSizeDrop !== true) ||
       reason === "gateway-mode-removed",
   );
+  if (
+    options.allowConfigSizeDrop === true &&
+    options.authorizedDestructivePaths !== undefined &&
+    unauthorizedDestructivePaths.length > 0
+  ) {
+    blocked.push(
+      `unauthorized-destructive-paths:${unauthorizedDestructivePaths.length}:${unauthorizedDestructivePaths.slice(0, 5).join(",")}`,
+    );
+  }
+  return blocked;
 }
 
 export function formatConfigArtifactTimestamp(ts: string): string {

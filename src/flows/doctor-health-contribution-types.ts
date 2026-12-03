@@ -40,6 +40,9 @@ type DoctorConfigResult = {
   sourceConfigValid?: boolean;
   sourceLastTouchedVersion?: string;
   skipPluginValidationOnWrite?: boolean;
+  /** Authority belongs to named migrations, never generic Doctor writes or updates. */
+  allowConfigSizeDropOnWrite?: boolean;
+  authorizedDestructivePaths?: readonly (readonly (string | number)[])[];
   explicitSetPaths?: readonly (readonly string[])[];
   persistCanonicalAgentRoster?: boolean;
   skipWizardMetadataForIncludeWrite?: boolean;

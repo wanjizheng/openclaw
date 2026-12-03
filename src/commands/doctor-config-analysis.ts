@@ -195,14 +195,16 @@ export function stripUnknownConfigKeys(
 ): {
   config: OpenClawConfig;
   removed: string[];
+  removedPaths: Array<readonly (string | number)[]>;
 } {
   const parsed = OpenClawSchema.safeParse(config);
   if (parsed.success) {
-    return { config, removed: [] };
+    return { config, removed: [], removedPaths: [] };
   }
 
   const next = structuredClone(config);
   const removed: string[] = [];
+  const removedPaths: Array<readonly (string | number)[]> = [];
   for (const issue of parsed.error.issues) {
     if (issue.code !== "unrecognized_keys") {
       continue;
@@ -232,11 +234,13 @@ export function stripUnknownConfigKeys(
         continue;
       }
       delete target[key];
-      removed.push(formatConfigKeyPath([...issuePath, key]));
+      const fullPath = [...issuePath, key];
+      removed.push(formatConfigKeyPath(fullPath));
+      removedPaths.push(fullPath);
     }
   }
 
-  return { config: next, removed };
+  return { config: next, removed, removedPaths };
 }
 
 /** Emits the final config advisories under the flow's prepared plugin metadata. */

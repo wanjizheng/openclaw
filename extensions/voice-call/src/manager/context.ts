@@ -22,6 +22,7 @@ export type CallManagerContext = {
   provider: VoiceCallProvider | null;
   config: VoiceCallConfig;
   coreSession?: VoiceCallCoreSessionConfig;
+  resolveAgentWorkspaceDir?: (agentId: string) => string;
   storePath: string;
   stateRuntime?: VoiceCallStateRuntime["state"];
   webhookUrl: string | null;
@@ -39,6 +40,8 @@ export type CallManagerContext = {
   beforeCallEnd?: (call: CallRecord) => Promise<void>;
   playRealtimeVoicemail?: (callId: CallId, instructions: string) => Promise<void> | undefined;
   beforeCarrierPlayback?: (callId: CallId) => Promise<void>;
+  beforeCallFinalized?: (call: CallRecord) => Promise<void>;
+  onCallEnded?: (call: CallRecord) => void | Promise<void>;
   onCallAnswered?: (call: CallRecord) => void;
   onCallerSpeech?: (call: CallRecord) => void;
   streamSessionIssuer?: StreamSessionIssuer;

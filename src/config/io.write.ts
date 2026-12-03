@@ -98,8 +98,7 @@ import {
   resolveConfigSizeBaselineBytes,
   resolveConfigStatMetadata,
   resolveConfigWriteDirectory,
-  resolveConfigWriteBlockingReasons,
-  resolveConfigWriteSuspiciousReasons,
+  resolveConfigWriteReasons,
   rollbackConfigFileWriteIfUnchanged,
 } from "./io.write-safety.js";
 import { prepareConfigWriteTopology } from "./io.write-topology.js";
@@ -361,9 +360,8 @@ export async function writeConfigFileFromContext(
   const committedRevision = hashConfigRevision(json, includeFileHashes, includeFileTargets);
   // Compare resolved modes: an unchanged authored $include has no local mode literal.
   const gatewayModeAfter = resolveGatewayMode(sourceConfigForPreflight);
-  const suspiciousReasons = resolveConfigWriteSuspiciousReasons({
-    existsBefore: snapshot.exists,
-    unreadableBefore: snapshot.readError != null,
+  const { suspiciousReasons, blockingReasons } = resolveConfigWriteReasons({
+    write: { snapshot, output: stampedOutputConfig, options, env: deps.env },
     sizeBaselineBytes,
     nextBytes,
     hasMetaBefore,
@@ -444,7 +442,6 @@ export async function writeConfigFileFromContext(
       }),
     );
   };
-  const blockingReasons = resolveConfigWriteBlockingReasons(suspiciousReasons, options);
   await rejectConfigWriteForBlockingReasons({
     deps,
     configPath,
