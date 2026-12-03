@@ -256,6 +256,9 @@ class ReleaseTests(unittest.TestCase):
         self.archive("core.tgz", {"package.json": json.dumps({
             "name": "openclaw", "version": "2026.10.3", "engines": {"node": ">=24.16.0 <25 || >=26.1.0"}})})
         events = []
+        health = iter(['{"ok":false}', '{"ok":true}'])
+        readiness_delays = []
+        real_await_readiness = OWNER.await_readiness
         real_run = OWNER.run
         install = Path(plan["prefix"]) / "lib/node_modules/openclaw"
         def execute(args, **options):
@@ -276,10 +279,12 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual((install / "node_modules/dependency").read_text(), "old dependency")
                 self.assertEqual((Path(plan["stateDir"]) / "agent.sqlite").read_text(), "old database")
         def cli(_plan, *args, **_options):
-            return "2026.7.1-2" if args == ("--version",) else '{"ok":true}'
+            return "2026.7.1-2" if args == ("--version",) else next(health)
         receipt = {"artifacts": {"core": {"file": "core.tgz"}, "voice": {"file": "voice.tgz"}}}
         with patch.object(OWNER, "verify", return_value=receipt), patch.object(OWNER, "service", side_effect=control), \
              patch.object(OWNER, "assert_services_stopped"), patch.object(OWNER, "cli", side_effect=cli), \
+             patch.object(OWNER, "await_readiness", side_effect=lambda plan, check: real_await_readiness(
+                 plan, check, clock=lambda: sum(readiness_delays), wait=readiness_delays.append)), \
              patch.object(OWNER, "run", side_effect=execute), \
              patch.object(OWNER.subprocess, "run", wraps=subprocess.run) as subprocess_run:
             # Only systemctl state probes are replaced; real tar fixtures still execute.
@@ -292,7 +297,8 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(OWNER.ReleaseError, "synthetic"):
                 OWNER.deploy(argparse.Namespace(receipt=str(receipt_path), plan=str(plan_path),
                     transaction=str(self.root / "deployment"), execute_deployment=True))
-        self.assertEqual(events, ["stop", "install", "stop", "daemon-reload", "start", "is-active"])
+        self.assertEqual(events, ["stop", "install", "stop", "daemon-reload", "start", "is-active", "is-active"])
+        self.assertEqual(readiness_delays, [5])
         self.assertEqual(OWNER.read_json(self.root / "deployment/transaction.json")["stage"], "rolled-back")
         self.assertTrue((self.root / "deployment/checkpoint.json").exists())
 

@@ -385,20 +385,23 @@ def validate_runtime(plan, receipt):
     if build.get("buildId") and server.get("buildId") != build["buildId"]:
         raise ReleaseError("Running Gateway build ID differs from installed core.")
 
-def await_runtime(plan, receipt, *, clock=time.monotonic, wait=time.sleep):
+def await_readiness(plan, check, *, clock=time.monotonic, wait=time.sleep):
     # Slow hosts can need several minutes for admission and plugin workers.
     budget = max(120, min(1800, int(plan.get("readinessTimeoutSeconds", 600))))
     deadline = clock() + budget
     last = None
     while True:
         try:
-            validate_runtime(plan, receipt)
+            check()
             return
         except (ReleaseError, OSError, ValueError, KeyError) as error:
             last = error
         if clock() >= deadline:
             raise ReleaseError(f"Runtime readiness timed out after {budget}s: {last}")
         wait(min(5, max(0, deadline - clock())))
+
+def await_runtime(plan, receipt, *, clock=time.monotonic, wait=time.sleep):
+    await_readiness(plan, lambda: validate_runtime(plan, receipt), clock=clock, wait=wait)
 
 def update_journal(transaction, journal, stage, **extra):
     journal.update(stage=stage, **extra)
@@ -415,11 +418,15 @@ def rollback(transaction, journal):
     service("daemon-reload", [])
     if journal["previouslyActive"]:
         service("start", journal["previouslyActive"])
-        service("is-active", journal["previouslyActive"])
-        if cli(plan, "--version", capture=True) != journal["oldVersion"]:
-            raise ReleaseError("Restored CLI identity differs from checkpoint.")
-        if json.loads(cli(plan, "gateway", "call", "health", "--json", capture=True)).get("ok") is not True:
-            raise ReleaseError("Restored Gateway RPC health failed.")
+
+        def check_restored_runtime():
+            service("is-active", journal["previouslyActive"])
+            if cli(plan, "--version", capture=True) != journal["oldVersion"]:
+                raise ReleaseError("Restored CLI identity differs from checkpoint.")
+            if json.loads(cli(plan, "gateway", "call", "health", "--json", capture=True)).get("ok") is not True:
+                raise ReleaseError("Restored Gateway RPC health failed.")
+
+        await_readiness(plan, check_restored_runtime)
     update_journal(transaction, journal, "rolled-back")
 
 def deployment_npm(plan):
