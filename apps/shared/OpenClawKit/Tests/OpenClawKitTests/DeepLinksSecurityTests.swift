@@ -19,6 +19,34 @@ private func gatewayLink(from raw: String) -> GatewayConnectDeepLink? {
 }
 
 @Suite struct DeepLinksSecurityTests {
+    @Test(arguments: [
+        ("::1", false, "ws://[::1]:18789"),
+        ("fd00::1", false, "ws://[fd00::1]:18789"),
+        ("fd00::1", true, "wss://[fd00::1]:18789"),
+        ("[::1]", false, "ws://[::1]:18789"),
+        ("[fd00::1]", true, "wss://[fd00::1]:18789"),
+        ("fe80::1%en0", false, "ws://[fe80::1%25en0]:18789"),
+        ("[fe80::1%en0]", false, "ws://[fe80::1%25en0]:18789"),
+        ("127.0.0.1", false, "ws://127.0.0.1:18789"),
+        ("gateway.example", true, "wss://gateway.example:18789"),
+    ])
+    func gatewayEndpointFormatsRawAndBracketedHosts(host: String, tls: Bool, expectedURL: String) {
+        let contextPaths: [String?] = [nil, "/gateways/team%2Fwatch"]
+        for contextPath in contextPaths {
+            let endpoint = GatewayConnectEndpoint(host: host, port: 18789, tls: tls, contextPath: contextPath)
+
+            #expect(endpoint.host == host)
+            #expect(endpoint.websocketURL?.absoluteString == expectedURL + (contextPath ?? ""))
+        }
+    }
+
+    @Test func gatewayEndpointRejectsEmbeddedPortInHost() {
+        let endpoint = GatewayConnectEndpoint(host: "gateway.example.com:8443", port: 18789, tls: true)
+
+        #expect(endpoint.host == "gateway.example.com:8443")
+        #expect(endpoint.websocketURL == nil)
+    }
+
     @Test func setupResultInitializerDefaultsOptionalFields() {
         let result = DevicePairSetupCodeResult(
             setupid: "setup-1",
@@ -194,12 +222,35 @@ private func gatewayLink(from raw: String) -> GatewayConnectDeepLink? {
                 GatewayConnectDeepLink.fromSetupCode(code))
     }
 
+    @Test(arguments: [
+        ("wss://gateway.example", 443, "wss://gateway.example"),
+        ("wss://gateway.example:443", 443, "wss://gateway.example"),
+        ("https://gateway.example:443", 443, "wss://gateway.example"),
+        ("wss://gateway.example:8443", 8443, "wss://gateway.example:8443"),
+        ("ws://127.0.0.1:80", 80, "ws://127.0.0.1:80"),
+        ("ws://127.0.0.1:18789", 18789, "ws://127.0.0.1:18789"),
+        ("wss://[::1]:443", 443, "wss://[::1]"),
+        ("wss://[::1]:8443", 8443, "wss://[::1]:8443"),
+    ])
+    func setupCodeOmitsDefaultWebSocketPortWithoutChangingEndpoint(
+        address: String,
+        port: Int,
+        expectedURL: String) throws
+    {
+        let payload = #"{"url":"\#(address)","bootstrapToken":"tok"}"#
+        let link = try #require(GatewayConnectDeepLink.fromSetupCode(setupCode(from: payload)))
+
+        #expect(link.port == port)
+        #expect(link.connectionEndpoints.first?.port == port)
+        #expect(link.websocketURL?.absoluteString == expectedURL)
+    }
+
     @Test func setupCodePreservesPrimaryGatewayContextPath() {
         let payload = #"{"url":"wss://gateway.example/openclaw-gw","bootstrapToken":"tok"}"#
         let link = GatewayConnectDeepLink.fromSetupCode(setupCode(from: payload))
 
         #expect(link?.contextPath == "/openclaw-gw")
-        #expect(link?.websocketURL?.absoluteString == "wss://gateway.example:443/openclaw-gw")
+        #expect(link?.websocketURL?.absoluteString == "wss://gateway.example/openclaw-gw")
     }
 
     @Test func setupCodeDecodesGatewayContextPathExactlyOnce() {
@@ -207,7 +258,7 @@ private func gatewayLink(from raw: String) -> GatewayConnectDeepLink? {
         let link = GatewayConnectDeepLink.fromSetupCode(setupCode(from: payload))
 
         #expect(link?.contextPath == "/openclaw%20gateway")
-        #expect(link?.websocketURL?.absoluteString == "wss://gateway.example:443/openclaw%20gateway")
+        #expect(link?.websocketURL?.absoluteString == "wss://gateway.example/openclaw%20gateway")
     }
 
     @Test func setupCodePreservesEscapedGatewayPathDelimiter() {
@@ -215,7 +266,7 @@ private func gatewayLink(from raw: String) -> GatewayConnectDeepLink? {
         let link = GatewayConnectDeepLink.fromSetupCode(setupCode(from: payload))
 
         #expect(link?.contextPath == "/openclaw%2Fgateway")
-        #expect(link?.websocketURL?.absoluteString == "wss://gateway.example:443/openclaw%2Fgateway")
+        #expect(link?.websocketURL?.absoluteString == "wss://gateway.example/openclaw%2Fgateway")
     }
 
     @Test func setupCodePreservesNonUTF8GatewayPathOctet() {
@@ -223,7 +274,7 @@ private func gatewayLink(from raw: String) -> GatewayConnectDeepLink? {
         let link = GatewayConnectDeepLink.fromSetupCode(setupCode(from: payload))
 
         #expect(link?.contextPath == "/openclaw%FFgateway")
-        #expect(link?.websocketURL?.absoluteString == "wss://gateway.example:443/openclaw%FFgateway")
+        #expect(link?.websocketURL?.absoluteString == "wss://gateway.example/openclaw%FFgateway")
     }
 
     @Test func setupCodeAllowsPrivateLanWs() {
@@ -412,6 +463,26 @@ private func gatewayLink(from raw: String) -> GatewayConnectDeepLink? {
                 password: nil))
     }
 
+    @Test(arguments: [
+        ("::1", false, "ws://[::1]:18789"),
+        ("fd00::1", false, "ws://[fd00::1]:18789"),
+        ("fd00::1", true, "wss://[fd00::1]:18789"),
+        ("[fd00::1]", false, "ws://[fd00::1]:18789"),
+        ("fe80::1%en0", false, "ws://[fe80::1%25en0]:18789"),
+        ("2001:db8::1", true, "wss://[2001:db8::1]:18789"),
+    ])
+    func setupCodeParsesIPv6HostPayload(host: String, tls: Bool, expectedURL: String) {
+        let payload = #"{"host":"\#(host)","port":18789,"tls":\#(tls),"bootstrapToken":"tok"}"#
+
+        for input in [payload, setupCode(from: payload)] {
+            let link = GatewayConnectDeepLink.fromSetupInput(input)
+
+            #expect(link?.host == host)
+            #expect(link?.bootstrapToken == "tok")
+            #expect(link?.websocketURL?.absoluteString == expectedURL)
+        }
+    }
+
     @Test func setupCodeParsesHostPayloadWithTLSDefaultPort() {
         let payload = #"{"host":"gateway.tailnet.ts.net","tls":true,"bootstrapToken":"tok"}"#
         #expect(
@@ -424,8 +495,9 @@ private func gatewayLink(from raw: String) -> GatewayConnectDeepLink? {
                 password: nil))
     }
 
-    @Test func setupCodeRejectsInsecureHostPayload() {
-        let payload = #"{"host":"gateway.tailnet.ts.net","port":18789,"tls":false,"bootstrapToken":"tok"}"#
+    @Test(arguments: ["gateway.tailnet.ts.net", "2001:db8::1", "[2001:db8::1]"])
+    func setupCodeRejectsInsecureHostPayload(host: String) {
+        let payload = #"{"host":"\#(host)","port":18789,"tls":false,"bootstrapToken":"tok"}"#
         #expect(GatewayConnectDeepLink.fromSetupCode(setupCode(from: payload)) == nil)
     }
 

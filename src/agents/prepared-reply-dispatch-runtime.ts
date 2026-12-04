@@ -3,8 +3,10 @@ import { createAbortError, racePromiseWithAbortSignal } from "../infra/abort-sig
 import { createDeferredCore } from "../shared/deferred.js";
 import { resolvePublishedModelCatalogOwner } from "./prepared-model-catalog-owner.js";
 import { assertPreparedModelRuntimeAdmissionCanWait } from "./prepared-model-runtime-admission.js";
+import { getPreparedModelRuntimePolicyConfigReader } from "./prepared-model-runtime-auth.js";
 import { readCapturedPreparedModelRuntimeCatalog } from "./prepared-model-runtime.capture.js";
 import { PreparedModelRuntimeOwnerNotPublishedError } from "./prepared-model-runtime.errors.js";
+import { markPreparedPluginGenerationConfigured } from "./prepared-model-runtime.plugin-generation.js";
 import type {
   PreparedModelRuntimeLease,
   PreparedModelRuntimeOwner,
@@ -14,42 +16,37 @@ import type {
 
 const EMPTY_REPLY_DISPATCH_PUBLICATION: readonly PreparedReplyDispatchRuntime[] = Object.freeze([]);
 
-function createReplyDispatchRuntime(
-  runtimeOwner: PreparedModelRuntimeOwner,
-): PreparedReplyDispatchRuntime {
-  const snapshot = runtimeOwner.snapshot!;
-  const owner = resolvePublishedModelCatalogOwner(snapshot);
-  const pluginGeneration = runtimeOwner.pluginGeneration;
-  const inboundPluginRegistry = pluginGeneration?.inboundPluginRegistry;
-  if (!pluginGeneration || !inboundPluginRegistry) {
-    throw new PreparedModelRuntimeOwnerNotPublishedError(
-      `prepared inbound plugin registry was not published for ${snapshot.agentDir}`,
-    );
-  }
-  return Object.freeze({
-    agentId: owner.agentId,
-    agentDir: owner.agentDir,
-    workspaceDir: owner.workspaceDir,
-    config: owner.config,
-    modelCatalog: owner.modelCatalog,
-    readFullModelCatalog: snapshot.readFullModelCatalog,
-    inboundPluginRegistry,
-    pluginGeneration,
-  });
-}
-
 function buildReplyDispatchPublication(
   owners: Iterable<PreparedModelRuntimeOwner>,
 ): readonly PreparedReplyDispatchRuntime[] {
   const runtimes = [...owners]
     .filter((owner) => owner.provenance === "configured")
-    .map((owner) => {
-      if (!owner.snapshot || owner.needsRefresh || owner.pending) {
+    .map((runtimeOwner) => {
+      if (!runtimeOwner.snapshot || runtimeOwner.needsRefresh || runtimeOwner.pending) {
         throw new PreparedModelRuntimeOwnerNotPublishedError(
-          `prepared reply dispatch runtime owner was not published for ${owner.input.agentId ?? owner.input.agentDir}`,
+          `prepared reply dispatch runtime owner was not published for ${runtimeOwner.input.agentId ?? runtimeOwner.input.agentDir}`,
         );
       }
-      return createReplyDispatchRuntime(owner);
+      const snapshot = runtimeOwner.snapshot;
+      const owner = resolvePublishedModelCatalogOwner(snapshot);
+      const pluginGeneration = runtimeOwner.pluginGeneration;
+      const inboundPluginRegistry = pluginGeneration?.inboundPluginRegistry;
+      if (!pluginGeneration || !inboundPluginRegistry) {
+        throw new PreparedModelRuntimeOwnerNotPublishedError(
+          `prepared inbound plugin registry was not published for ${snapshot.agentDir}`,
+        );
+      }
+      return Object.freeze({
+        agentId: owner.agentId,
+        agentDir: owner.agentDir,
+        workspaceDir: owner.workspaceDir,
+        config: owner.config,
+        readPolicyConfig: getPreparedModelRuntimePolicyConfigReader(snapshot),
+        modelCatalog: owner.modelCatalog,
+        readFullModelCatalog: snapshot.readFullModelCatalog,
+        inboundPluginRegistry,
+        pluginGeneration,
+      });
     })
     .toSorted((left, right) => left.agentId.localeCompare(right.agentId));
   if (new Set(runtimes.map((runtime) => runtime.agentId)).size !== runtimes.length) {
@@ -60,6 +57,14 @@ function buildReplyDispatchPublication(
   return Object.freeze(runtimes);
 }
 
+type PreparedReplyDispatchLoadParams = {
+  agentId: string;
+  abortSignal?: AbortSignal;
+  demand?: "interactive" | "scheduled";
+  /** Transfers the captured generation to a request preparing execution from these facts. */
+  onRuntimeLease?: (lease: PreparedModelRuntimeLease) => void;
+};
+
 type PreparedReplyDispatchPublicationHost = Readonly<{
   retainOwner: (
     owner: PreparedModelRuntimeOwner,
@@ -67,11 +72,12 @@ type PreparedReplyDispatchPublicationHost = Readonly<{
   ) => PreparedModelRuntimeLease;
   isGatewayLifecycleActive: () => boolean;
   getConfiguredOwner: (agentId: string) => PreparedModelRuntimeOwner | undefined;
-  getPendingReplacement: () => Promise<void> | undefined;
+  getPendingReplacement: (agentId: string) => Promise<void> | undefined;
   isStartupPending: () => boolean;
+  ensureReady: (params: PreparedReplyDispatchLoadParams) => Promise<void>;
 }>;
 
-/** Reads one immutable configured Gateway dispatch generation without activating an owner. */
+/** Reads an immutable dispatch generation after the lifecycle's demand preparation. */
 export class PreparedReplyDispatchPublicationOwner {
   #publication = EMPTY_REPLY_DISPATCH_PUBLICATION;
   #changed = createDeferredCore();
@@ -96,11 +102,7 @@ export class PreparedReplyDispatchPublicationOwner {
   }
 
   rebuild(owners: Iterable<PreparedModelRuntimeOwner>): void {
-    this.#publish(
-      this.host.isGatewayLifecycleActive()
-        ? buildReplyDispatchPublication(owners)
-        : EMPTY_REPLY_DISPATCH_PUBLICATION,
-    );
+    this.stage(owners)();
   }
 
   stage(owners: Iterable<PreparedModelRuntimeOwner>): () => void {
@@ -133,16 +135,11 @@ export class PreparedReplyDispatchPublicationOwner {
     );
   }
 
-  readonly load = async ({
-    agentId,
-    abortSignal,
-    onRuntimeLease,
-  }: {
-    agentId: string;
-    abortSignal?: AbortSignal;
-    /** Transfers the captured generation to a request preparing execution from these facts. */
-    onRuntimeLease?: (lease: PreparedModelRuntimeLease) => void;
-  }): Promise<PreparedReplyDispatchRuntime | undefined> => {
+  readonly load = async (
+    params: PreparedReplyDispatchLoadParams,
+  ): Promise<PreparedReplyDispatchRuntime | undefined> => {
+    const { agentId, abortSignal, onRuntimeLease } = params;
+    let demandPrepared = false;
     for (;;) {
       if (abortSignal?.aborted) {
         throw createAbortError("Prepared reply dispatch admission aborted", {
@@ -152,16 +149,21 @@ export class PreparedReplyDispatchPublicationOwner {
       if (!this.host.isGatewayLifecycleActive()) {
         return undefined;
       }
-      const replacement = this.host.getPendingReplacement();
+      const replacement = this.host.getPendingReplacement(agentId);
+      const pendingOwner = replacement ? undefined : this.host.getConfiguredOwner(agentId);
       if (replacement) {
         assertPreparedModelRuntimeAdmissionCanWait();
-        await racePromiseWithAbortSignal(replacement, abortSignal);
+      } else if (pendingOwner?.pending) {
+        assertPreparedModelRuntimeAdmissionCanWait(pendingOwner);
+      }
+      if (!demandPrepared) {
+        await this.host.ensureReady(params);
+        demandPrepared = true;
         continue;
       }
-      const pendingOwner = this.host.getConfiguredOwner(agentId);
-      if (pendingOwner?.pending) {
-        assertPreparedModelRuntimeAdmissionCanWait(pendingOwner);
-        await racePromiseWithAbortSignal(pendingOwner.pending, abortSignal);
+      const pending = replacement ?? pendingOwner?.pending;
+      if (pending) {
+        await racePromiseWithAbortSignal<void | PreparedModelRuntimeSnapshot>(pending, abortSignal);
         continue;
       }
       const runtime = this.#publication.find((candidate) => candidate.agentId === agentId);
@@ -175,6 +177,7 @@ export class PreparedReplyDispatchPublicationOwner {
           `prepared reply dispatch runtime owner was not published for ${agentId}`,
         );
       }
+      markPreparedPluginGenerationConfigured(runtime.pluginGeneration);
       if (onRuntimeLease) {
         if (
           !pendingOwner?.snapshot ||
@@ -191,7 +194,11 @@ export class PreparedReplyDispatchPublicationOwner {
         try {
           onRuntimeLease(lease);
           const catalog = readCapturedPreparedModelRuntimeCatalog(lease.snapshot);
-          return Object.freeze({ ...runtime, readFullModelCatalog: () => catalog });
+          return Object.freeze({
+            ...runtime,
+            modelCatalog: lease.snapshot.modelCatalog,
+            readFullModelCatalog: () => catalog,
+          });
         } catch (error) {
           await lease[Symbol.asyncDispose]();
           throw error;

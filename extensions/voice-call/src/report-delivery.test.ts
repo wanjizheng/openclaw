@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { VoiceCallConfigSchema } from "./config.js";
+import { normalizeVoiceCallConfig } from "./config.js";
 import { normalizeDiscordReportTarget } from "./report-config.js";
 import { deliverPostCallReport } from "./report-delivery.js";
 
@@ -54,7 +54,7 @@ describe("explicit post-call report delivery", () => {
     async (allowed) => {
       const { sendText, outboundRuntime } = fixture();
       const coreConfig = { channels: { discord: { allowFrom: [allowed] } } };
-      const config = VoiceCallConfigSchema.parse({
+      const config = normalizeVoiceCallConfig({
         postCallReport: {
           discord: { target: "discord:channel:987654321098765432", accountId: "reports" },
         },
@@ -81,7 +81,7 @@ describe("explicit post-call report delivery", () => {
     "canonicalizes %s without duplicating prefixes",
     async (target) => {
       const { sendText, outboundRuntime } = fixture();
-      const config = VoiceCallConfigSchema.parse({
+      const config = normalizeVoiceCallConfig({
         postCallReport: { discord: { target } },
       }).postCallReport;
       expect(
@@ -138,9 +138,7 @@ describe("explicit post-call report delivery", () => {
     "",
   ])("rejects ambiguous or policy-like report target %s", (target) => {
     expect(normalizeDiscordReportTarget(target)).toBeUndefined();
-    expect(
-      VoiceCallConfigSchema.safeParse({ postCallReport: { discord: { target } } }).success,
-    ).toBe(false);
+    expect(() => normalizeVoiceCallConfig({ postCallReport: { discord: { target } } })).toThrow();
   });
 
   it("rejects recipient lists, access policy fields and invalid explicit accounts", () => {
@@ -150,7 +148,7 @@ describe("explicit post-call report delivery", () => {
       { target: "user:123", accountId: "*" },
       { target: "user:123", accountId: "" },
     ]) {
-      expect(VoiceCallConfigSchema.safeParse({ postCallReport: { discord } }).success).toBe(false);
+      expect(() => normalizeVoiceCallConfig({ postCallReport: { discord } })).toThrow();
     }
   });
 });

@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { asFiniteNumber } from "@openclaw/normalization-core/number-coercion";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
@@ -14,10 +13,10 @@ import { assertSupportedSessionStoreEntry } from "../config/sessions/supported-s
 import { listConfiguredSessionStoreAgentIds } from "../config/sessions/targets.js";
 import type { SessionScope } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { preparePluginDoctorSessionStoreAgentIds } from "../plugins/doctor-contract-preparation.js";
 import {
   collectRelevantDoctorPluginIds,
   isPluginDoctorMigrationDeferred,
-  listPluginDoctorSessionStoreAgentIds,
 } from "../plugins/doctor-contract-registry.js";
 import {
   LEGACY_IMPLICIT_AGENT_ID as DEFAULT_AGENT_ID,
@@ -39,13 +38,12 @@ import {
   resolveDeferredPluginSessionStoreSource,
 } from "./deferred-plugin-session-sources.js";
 import { expandHomePrefix } from "./home-dir.js";
+import { readDirectoryEntriesSync } from "./path-existence.js";
+import { safeStatSync } from "./path-guards.js";
 import { importLegacyAcpSessionMetadata } from "./state-migrations.acp-session-metadata.js";
 import {
-  existsDir,
-  migrationFileExists,
   parseSessionStoreJson5,
   readSessionStoreJson5,
-  safeReadDir,
   type SessionEntryLike,
 } from "./state-migrations.fs.js";
 import { saveLegacySessionStore } from "./state-migrations.legacy-session-store.js";
@@ -55,25 +53,29 @@ import {
   sessionStorePathsMatch,
 } from "./state-migrations.session-store-paths.js";
 import {
+  isAmbiguousSharedStoreKey,
   isLegacyDefaultMainAliasKey,
   resolveCanonicalAgentSessionOwner,
   type PreparedLegacySessionSurfaces,
 } from "./state-migrations.session-surfaces.js";
 import type { MigrationMessages, SessionStoreAliasPlan } from "./state-migrations.types.js";
+import { decodeUtf8Input, Utf8InputError } from "./utf8-input.js";
 
 type SessionKeyCanonicalizationOptions = {
   agentId: string;
   mainKey: string;
   scope?: SessionScope;
-  skipCrossAgentRemap?: boolean;
-  preserveCanonicalAgentOwner?: boolean;
   preserveAmbiguousKeys?: boolean;
   preserveForeignMainAliases?: boolean;
   legacySessionSurfaces?: PreparedLegacySessionSurfaces["surfaces"];
 };
 
-function canonicalizeSessionKeyForAgent(
-  params: SessionKeyCanonicalizationOptions & { key: string },
+function canonicalizeLegacySessionKeyForAgent(
+  params: SessionKeyCanonicalizationOptions & {
+    key: string;
+    skipCrossAgentRemap?: boolean;
+    preserveCanonicalAgentOwner?: boolean;
+  },
 ): string {
   const raw = params.key.trim();
   if (!raw) {
@@ -226,7 +228,12 @@ export function canonicalizeSessionStore({
     if (!entry || typeof entry !== "object") {
       continue;
     }
-    const canonicalKey = canonicalizeSessionKeyForAgent({ ...options, key });
+    const canonicalKey = canonicalizeLegacySessionKeyForAgent({
+      ...options,
+      key,
+      skipCrossAgentRemap: options.preserveAmbiguousKeys,
+      preserveCanonicalAgentOwner: true,
+    });
     const isCanonical = canonicalKey === key;
     if (!isCanonical) {
       legacyKeys.push(key);
@@ -244,29 +251,6 @@ export function canonicalizeSessionStore({
   }
 
   return { store: canonical, legacyKeys };
-}
-
-export function isAmbiguousSharedStoreKey(
-  key: string,
-  mainKey: string,
-  scope?: SessionScope,
-): boolean {
-  const raw = key.trim();
-  const lower = normalizeLowercaseStringOrEmpty(raw);
-  if (!raw || lower === "global" || lower === "unknown") {
-    return false;
-  }
-  if (
-    scope === "global" &&
-    canonicalizeMainSessionAlias({
-      cfg: { session: { scope, mainKey } },
-      agentId: DEFAULT_AGENT_ID,
-      sessionKey: lower,
-    }) === "global"
-  ) {
-    return false;
-  }
-  return !resolveCanonicalAgentSessionOwner(raw) || isLegacyDefaultMainAliasKey(lower, mainKey);
 }
 
 export function aliasedSessionStoreMigrationWarning(params: {
@@ -318,12 +302,6 @@ function sessionStoreMayNeedCanonicalization(params: {
     if (lowerKey === DEFAULT_MAIN_KEY || lowerKey === params.mainKey) {
       return true;
     }
-    if (lowerKey.startsWith("subagent:")) {
-      return true;
-    }
-    if (lowerKey.startsWith("group:") || lowerKey.startsWith("channel:")) {
-      return true;
-    }
     if (!lowerKey.startsWith("agent:")) {
       return true;
     }
@@ -362,15 +340,12 @@ function sessionStoreMayNeedCanonicalization(params: {
 export function listLegacySessionKeys({
   store,
   ...options
-}: Omit<
-  SessionKeyCanonicalizationOptions,
-  "skipCrossAgentRemap" | "preserveCanonicalAgentOwner"
-> & {
+}: SessionKeyCanonicalizationOptions & {
   store: Record<string, SessionEntryLike>;
 }): string[] {
   return Object.keys(store).filter(
     (key) =>
-      canonicalizeSessionKeyForAgent({
+      canonicalizeLegacySessionKeyForAgent({
         ...options,
         key,
         skipCrossAgentRemap: options.preserveAmbiguousKeys,
@@ -380,7 +355,7 @@ export function listLegacySessionKeys({
 }
 
 export function removeDirIfEmpty(dir: string) {
-  if (!existsDir(dir) || safeReadDir(dir).length > 0) {
+  if (!safeStatSync(dir)?.isDirectory() || readDirectoryEntriesSync(dir).length > 0) {
     return;
   }
   try {
@@ -424,11 +399,11 @@ export async function migrateOrphanedSessionKeys(params: {
       : undefined;
   const pluginAgentIds =
     params.additionalAgentIds ??
-    listPluginDoctorSessionStoreAgentIds({
+    (await preparePluginDoctorSessionStoreAgentIds({
       config: params.cfg,
       env,
       pluginIds: collectRelevantDoctorPluginIds(params.cfg),
-    });
+    }));
   const pluginAgentIdSet = new Set(pluginAgentIds.map((id) => normalizeAgentId(id)));
 
   // Fixed session.store paths can be shared by several agent owners.
@@ -471,8 +446,8 @@ export async function migrateOrphanedSessionKeys(params: {
   // orphaned stores left behind by older configs. Active custom-template paths
   // are already covered by the configured-agents loop above.
   const agentsDir = path.join(stateDir, "agents");
-  if (existsDir(agentsDir)) {
-    for (const dirEntry of safeReadDir(agentsDir)) {
+  if (safeStatSync(agentsDir)?.isDirectory()) {
+    for (const dirEntry of readDirectoryEntriesSync(agentsDir)) {
       if (dirEntry.isDirectory()) {
         const diskAgentId = normalizeAgentId(dirEntry.name);
         if (diskAgentId) {
@@ -500,7 +475,7 @@ export async function migrateOrphanedSessionKeys(params: {
     // An unknown relationship may have grouped a readable store behind an
     // inaccessible pathname. Read from a usable alias so the group still gets
     // the unresolved-identity warning before any rewrite is attempted.
-    const storePath = [...storePaths].find((candidate) => migrationFileExists(candidate));
+    const storePath = [...storePaths].find((candidate) => safeStatSync(candidate)?.isFile());
     if (!storePath) {
       continue;
     }
@@ -509,9 +484,13 @@ export async function migrateOrphanedSessionKeys(params: {
     );
     let parsed: ReturnType<typeof parseSessionStoreJson5>;
     try {
-      parsed = parseSessionStoreJson5(fs.readFileSync(storePath, "utf-8"));
+      parsed = parseSessionStoreJson5(
+        decodeUtf8Input(fs.readFileSync(storePath), "Legacy session store"),
+      );
     } catch (err) {
-      warnings.push(`Could not read ${storePath}: ${String(err)}`);
+      (err instanceof Utf8InputError ? recoverableWarnings : warnings).push(
+        `Could not read ${storePath}: ${String(err)}`,
+      );
       continue;
     }
     if (
@@ -576,8 +555,6 @@ export async function migrateOrphanedSessionKeys(params: {
         agentId: storeAgentId,
         mainKey,
         scope,
-        skipCrossAgentRemap: preserveAmbiguousKeys,
-        preserveCanonicalAgentOwner: true,
         preserveAmbiguousKeys,
         preserveForeignMainAliases: pluginForeignMainAliasRisk,
         legacySessionSurfaces: legacySessionSurfaces.surfaces,
@@ -645,11 +622,11 @@ export async function migrateLegacyAcpSessionMetadata(params: {
   const storeConfig = params.cfg.session?.store;
   const pluginAgentIds =
     params.pluginSessionStoreAgentIds ??
-    listPluginDoctorSessionStoreAgentIds({
+    (await preparePluginDoctorSessionStoreAgentIds({
       config: params.cfg,
       env,
       pluginIds: collectRelevantDoctorPluginIds(params.cfg),
-    });
+    }));
   const normalizedPluginAgentIds = new Set(pluginAgentIds.map((id) => normalizeAgentId(id)));
   const declaredAgentIds = new Set([
     ...listConfiguredSessionStoreAgentIds(params.cfg).map((id) => normalizeAgentId(id)),
@@ -695,39 +672,29 @@ export async function migrateLegacyAcpSessionMetadata(params: {
   }> = [];
 
   for (const target of targets) {
-    const sourcePath = migrationFileExists(target.storePath)
+    // Core import may archive the index while its ACP metadata still awaits the plugin.
+    const sourcePath = safeStatSync(target.storePath)?.isFile()
       ? target.storePath
-      : resolveDeferredPluginSessionStoreSource({ cfg: params.cfg, target, env });
+      : resolveDeferredPluginSessionStoreSource({ target, env });
     if (!sourcePath) {
       continue;
     }
-    const group = storeGroups.find(({ target: existing }) =>
+    let group = storeGroups.find(({ target: existing }) =>
       sessionStorePathsMatch(existing.storePath, target.storePath),
     );
     const matchingDeclaredTargets = declaredTargets.filter((declaredTarget) =>
       sessionStorePathsMatch(target.storePath, declaredTarget.storePath),
     );
-    if (group) {
-      group.agentIds.add(normalizeAgentId(target.agentId));
-      group.aliasCandidates.add(target.storePath);
-      for (const declaredTarget of matchingDeclaredTargets) {
-        group.agentIds.add(declaredTarget.agentId);
-        group.aliasCandidates.add(declaredTarget.storePath);
-      }
-      continue;
+    if (!group) {
+      group = { target, sourcePath, agentIds: new Set(), aliasCandidates: new Set() };
+      storeGroups.push(group);
     }
-    storeGroups.push({
-      target,
-      sourcePath,
-      agentIds: new Set([
-        normalizeAgentId(target.agentId),
-        ...matchingDeclaredTargets.map((declaredTarget) => declaredTarget.agentId),
-      ]),
-      aliasCandidates: new Set([
-        target.storePath,
-        ...matchingDeclaredTargets.map((declaredTarget) => declaredTarget.storePath),
-      ]),
-    });
+    group.agentIds.add(normalizeAgentId(target.agentId));
+    group.aliasCandidates.add(target.storePath);
+    for (const declaredTarget of matchingDeclaredTargets) {
+      group.agentIds.add(declaredTarget.agentId);
+      group.aliasCandidates.add(declaredTarget.storePath);
+    }
   }
 
   for (const { target, sourcePath, agentIds, aliasCandidates } of storeGroups) {
@@ -735,25 +702,15 @@ export async function migrateLegacyAcpSessionMetadata(params: {
     if (deferredPluginSessionStoreIds({ target, pending }).some(isPluginDoctorMigrationDeferred)) {
       continue;
     }
+    // An archived index is read-only evidence; consumption is recorded, never rewritten.
     const preserveSource =
       sourcePath !== storePath ||
-      preserveDeferredPluginSessionSource({
-        cfg: params.cfg,
-        env,
-        target,
-        pending,
-      });
+      preserveDeferredPluginSessionSource({ cfg: params.cfg, env, target, pending });
     const storeAliases = resolveSessionStoreAliasPlan(storePath, aliasCandidates);
     const pluginForeignMainAliasRisk = pluginTargets.some((pluginTarget) =>
       sessionStorePathsMatch(storePath, pluginTarget.storePath),
     );
-    let parsed: ReturnType<typeof readSessionStoreJson5>;
-    try {
-      parsed = readSessionStoreJson5(sourcePath);
-    } catch (err) {
-      warnings.push(`Could not read ${storePath}: ${String(err)}`);
-      continue;
-    }
+    const parsed = readSessionStoreJson5(sourcePath);
     if (!parsed.ok) {
       continue;
     }
@@ -813,7 +770,7 @@ export async function migrateLegacyAcpSessionMetadata(params: {
           continue;
         }
         const rowAgentId = resolveCanonicalAgentSessionOwner(sessionKey) ?? target.agentId;
-        const canonicalSessionKey = canonicalizeSessionKeyForAgent({
+        const canonicalSessionKey = canonicalizeLegacySessionKeyForAgent({
           key: sessionKey,
           agentId: rowAgentId,
           mainKey,
@@ -852,7 +809,7 @@ export async function migrateLegacyAcpSessionMetadata(params: {
       continue;
     }
     try {
-      if (!preserveSource && sourcePath === storePath) {
+      if (!preserveSource) {
         await saveSessionStoreStrict(storePath, normalized);
       }
       changes.push(
@@ -871,11 +828,9 @@ export async function migrateLegacyAcpSessionMetadata(params: {
 function resolveStorePathFromTemplate(
   template: string,
   agentId: string,
-  env?: NodeJS.ProcessEnv,
+  env: NodeJS.ProcessEnv,
 ): string {
-  const expand = (s: string) =>
-    s.startsWith("~") ? expandHomePrefix(s, { env: env ?? process.env, homedir: os.homedir }) : s;
-  return path.resolve(expand(template.replaceAll("{agentId}", agentId)));
+  return path.resolve(expandHomePrefix(template.replaceAll("{agentId}", agentId), { env }));
 }
 
 export function mergeSessionStoreAliasPlans(
@@ -944,7 +899,7 @@ export function resolveSessionStoreOwnership(params: {
   const preserveAmbiguousKeys = targetStoreOwnerCount > 1;
   const candidateStorePaths = [...configuredOwnerStorePaths];
   const agentsDir = path.join(params.stateDir, "agents");
-  for (const entry of safeReadDir(agentsDir)) {
+  for (const entry of readDirectoryEntriesSync(agentsDir)) {
     if (entry.isDirectory()) {
       candidateStorePaths.push(path.join(agentsDir, entry.name, "sessions", "sessions.json"));
     }

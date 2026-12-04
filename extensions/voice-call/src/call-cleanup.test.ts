@@ -6,6 +6,7 @@ import type {
 } from "openclaw/plugin-sdk/plugin-state-runtime";
 import {
   createPluginStateKeyedStoreForTests,
+  createPluginStateKeyedStoreV2ForTests,
   resetPluginStateStoreForTests,
 } from "openclaw/plugin-sdk/plugin-state-test-runtime";
 import { closeOpenClawStateDatabaseAsync } from "openclaw/plugin-sdk/sqlite-runtime-testing";
@@ -66,7 +67,7 @@ function fixture() {
     };
   }
   const stateRuntime: VoiceCallStateRuntime["state"] = {
-    openKeyedStore: openStore,
+    openKeyedStoreV2: openStore as VoiceCallStateRuntime["state"]["openKeyedStoreV2"],
     resolveStateDir: () => "/synthetic/state",
     openChannelIngressQueue: () => {
       throw new Error("unused queue");
@@ -145,52 +146,78 @@ beforeEach(() => {
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
 describe("durable terminal cleanup", () => {
-  it("replays an obligation from real SQLite after closing the old owner and database", async () => {
-    const f = fixture();
-    const storePath = tempDirs.make("voice-call-cleanup-durable-");
-    const original = f.deps.stateRuntime;
-    if (!original) {
-      throw new Error("Expected fixture state runtime");
-    }
-    const stateRuntime: VoiceCallStateRuntime["state"] = {
-      ...original,
-      openKeyedStore: <T>(options: OpenAsyncKeyedStoreOptions) =>
-        createPluginStateKeyedStoreForTests<T>("voice-call", options),
-    };
-    const first = createCallCleanup({ ...f.deps, storePath, stateRuntime });
-    try {
-      await first.enqueue(f.call);
-      await first.stop();
-      await closeOpenClawStateDatabaseAsync();
-      resetPluginStateStoreForTests();
-      const nextScheduler = fixture().deps.scheduler;
-      const next = createCallCleanup({
-        ...f.deps,
-        storePath,
-        stateRuntime,
-        scheduler: nextScheduler,
-      });
-      try {
-        await next.start();
-        expect(mocks.deleteSessionEntry).toHaveBeenCalledWith(
-          expect.objectContaining({ expectedSessionId: "old-session" }),
-        );
-        const pending = stateRuntime.openKeyedStore<unknown>({
-          namespace: "terminal-cleanup",
-          maxEntries: 10000,
-          overflowPolicy: "reject-new",
-          env: { ...process.env, OPENCLAW_STATE_DIR: storePath },
-        });
-        expect(await pending.entries()).toEqual([]);
-      } finally {
-        await next.stop();
+  it.each([false, true])(
+    "replays a SQLite obligation after closing the old owner and database (legacy writer: %s)",
+    async (legacy) => {
+      const f = fixture();
+      const storePath = tempDirs.make("voice-call-cleanup-durable-");
+      const original = f.deps.stateRuntime;
+      if (!original) {
+        throw new Error("Expected fixture state runtime");
       }
-    } finally {
-      await first.stop();
-      await closeOpenClawStateDatabaseAsync();
-      resetPluginStateStoreForTests();
-    }
-  });
+      const stateRuntime: VoiceCallStateRuntime["state"] = {
+        ...original,
+        openKeyedStoreV2: <T>(options: OpenAsyncKeyedStoreOptions) =>
+          createPluginStateKeyedStoreV2ForTests<T>("voice-call", options, { assertCurrent() {} }),
+      };
+      const first = createCallCleanup({ ...f.deps, storePath, stateRuntime });
+      try {
+        if (legacy) {
+          const previous = createPluginStateKeyedStoreForTests("voice-call", {
+            namespace: "terminal-cleanup",
+            maxEntries: 10000,
+            overflowPolicy: "reject-new",
+            env: { ...process.env, OPENCLAW_STATE_DIR: storePath },
+          });
+          await previous.register("call:" + f.call.callId, {
+            callId: f.call.callId,
+            agentId: "sales",
+            ready: true,
+            audioDir: "/synthetic/audio-old",
+            audioDone: false,
+            session: {
+              agentId: "sales",
+              storePath: "/synthetic/session-store",
+              sessionKey: f.call.sessionKey,
+              expectedSessionId: "old-session",
+              done: false,
+            },
+          });
+        } else {
+          await first.enqueue(f.call);
+        }
+        await first.stop();
+        await closeOpenClawStateDatabaseAsync();
+        resetPluginStateStoreForTests();
+        const nextScheduler = fixture().deps.scheduler;
+        const next = createCallCleanup({
+          ...f.deps,
+          storePath,
+          stateRuntime,
+          scheduler: nextScheduler,
+        });
+        try {
+          await next.start();
+          expect(mocks.deleteSessionEntry).toHaveBeenCalledWith(
+            expect.objectContaining({ expectedSessionId: "old-session" }),
+          );
+          const pending = stateRuntime.openKeyedStoreV2<unknown>({
+            namespace: "terminal-cleanup",
+            maxEntries: 10000,
+            overflowPolicy: "reject-new",
+            env: { ...process.env, OPENCLAW_STATE_DIR: storePath },
+          });
+          expect(await pending.entries()).toEqual([]);
+        } finally {
+          await next.stop();
+        }
+      } finally {
+        await first.stop();
+        await closeOpenClawStateDatabaseAsync();
+        resetPluginStateStoreForTests();
+      }
+    },
+  );
 
   it("persists before dispatch and cleans after retirement with exact frozen identities", async () => {
     const f = fixture();

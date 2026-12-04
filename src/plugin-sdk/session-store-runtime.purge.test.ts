@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { replaceSessionEntry } from "../config/sessions/session-accessor.js";
-import { replaceTranscriptEvents } from "../config/sessions/session-accessor.sqlite-transcript-write.js";
+import { replaceTranscriptEvents } from "../config/sessions/session-accessor.sqlite-transcript-write.test-support.js";
 import { resolveSqliteTargetFromSessionStorePath } from "../config/sessions/session-sqlite-target.js";
 import { waitForSessionTranscriptProjection } from "../config/sessions/session-transcript-reconcile.js";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
@@ -13,7 +13,7 @@ import {
 } from "../state/openclaw-agent-db.js";
 import { tableExists } from "../state/openclaw-state-db-schema-helpers.js";
 import { useSessionStoreTempDirs } from "../test-utils/session-state-cleanup.js";
-import { appendSqliteTrajectoryRuntimeEvents } from "../trajectory/runtime-store.sqlite.js";
+import { appendSqliteTrajectoryRuntimeEvents } from "../trajectory/runtime-store.test-support.js";
 import { deleteSessionEntry, getSessionEntry } from "./session-store-runtime.js";
 
 const directories = useSessionStoreTempDirs(afterAll, "openclaw-sdk-session-purge-");

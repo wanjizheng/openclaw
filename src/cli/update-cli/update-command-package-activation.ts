@@ -1,14 +1,15 @@
 import { formatErrorMessage } from "../../infra/errors.js";
 import { capturePackageActivationRuntime } from "../../infra/package-update-activation-paths.js";
 import type { PackageActivationRuntime } from "../../infra/package-update-activation-runtime.types.js";
-import {
-  assertNoPendingPackageActivation,
-  settlePendingPackageActivation,
-} from "../../infra/package-update-activation.js";
+import { assertNoPendingPackageActivation } from "../../infra/package-update-activation.js";
 import { resolveUpdateInstallRoot } from "../../infra/update-install-root.js";
 import { defaultRuntime } from "../../runtime.js";
 import type { MutableUpdateExecutionParams } from "./update-command-execution.types.js";
-import { reserveUpdateCommandExecutorSlot } from "./update-command-executor.js";
+import {
+  captureUpdateCommandExecutorAuthority,
+  reserveUpdateCommandExecutorSlot,
+  type UpdateCommandExecutor,
+} from "./update-command-executor.js";
 import type { PackageInstallUpdateParams } from "./update-command-package.js";
 import { UpdateCommandPendingRecoveryFailure } from "./update-command-result.js";
 
@@ -20,16 +21,26 @@ export function assertUpdatePackageActivationAdmission(
   try {
     assertNoPendingPackageActivation(resolveUpdateInstallRoot(root), options);
   } catch (cause) {
+    const message = formatErrorMessage(cause);
     throw new UpdateCommandPendingRecoveryFailure(
       {
         status: "error",
         mode: "unknown",
         root,
         reason: "update-recovery-pending",
-        steps: [],
+        steps: [
+          {
+            name: "update-recovery-pending",
+            command: "openclaw update",
+            cwd: root,
+            durationMs: 0,
+            exitCode: 1,
+            diagnostics: [message],
+          },
+        ],
         durationMs: 0,
       },
-      formatErrorMessage(cause),
+      message,
       { cause },
     );
   }
@@ -42,26 +53,22 @@ export function assertUpdatePackageActivationAdmission(
   }
 }
 
-/** Settle a retained operation whose only blocker is a lost or replaced handoff lease. */
-export async function settleStalePackageActivationAdmission(
+/** Own interruption settlement for the package root before target metadata can block. */
+export async function admitUpdatePackageRoot(
+  executor: UpdateCommandExecutor,
   root: string,
-  dryRun: boolean | undefined,
-): Promise<string | undefined> {
-  const settled = await settlePendingPackageActivation(
-    resolveUpdateInstallRoot(root),
-    undefined,
-    undefined,
-    { onlyStaleLease: true, dryRun },
-  ).catch((cause: unknown) => {
-    throw new UpdateCommandPendingRecoveryFailure(
-      { status: "error", mode: "unknown", root, steps: [], durationMs: 0 },
-      formatErrorMessage(cause),
-      { cause },
-    );
+  serviceRoot: string | undefined,
+  run: MutableUpdateExecutionParams["opts"]["run"],
+): Promise<void> {
+  assertUpdatePackageActivationAdmission(root, { serviceRoot });
+  const fence = await executor.enter(root, { preflight: true, serviceRoot });
+  if (run) {
+    run.executorFence = fence;
+  }
+  fence.assertCurrent();
+  assertUpdatePackageActivationAdmission(captureUpdateCommandExecutorAuthority(fence).installKey, {
+    serviceRoot,
   });
-  return settled
-    ? `${dryRun ? "Would settle" : "Settled"} previous package update ${settled.operationId} (${settled.reason}); update can proceed past package recovery admission. Evidence ${dryRun ? "would be retained" : "retained"} at ${settled.retained}.${settled.warning ? ` ${settled.warning}` : ""}`
-    : undefined;
 }
 
 export function createPackageUpdateActivationOptions(params: {

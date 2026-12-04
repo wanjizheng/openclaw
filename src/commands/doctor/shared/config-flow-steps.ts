@@ -1,14 +1,13 @@
-// Doctor config-flow steps for legacy compatibility and unknown-key cleanup.
 import { isDeepStrictEqual } from "node:util";
-import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { asOptionalObjectRecord, isRecord } from "@openclaw/normalization-core/record-coerce";
+import { note } from "../../../../packages/terminal-core/src/note.js";
 import {
   getDeferredPluginMigrationConfigFacts,
   setDeferredPluginMigrationConfigFacts,
 } from "../../../config/deferred-plugin-migration-config.js";
 import { restoreEnvVarRefsFromResolved } from "../../../config/env-preserve.js";
 import {
-  collectDestructiveChanges,
-  parseConfigPathKey,
+  resolveDestructiveConfigPaths,
   type ConfigPath,
 } from "../../../config/io.destructive-paths.js";
 import { coerceConfig } from "../../../config/io.read-helpers.js";
@@ -17,19 +16,45 @@ import { formatConfigIssueLines } from "../../../config/issue-format.js";
 import { createMergePatch } from "../../../config/merge-patch.js";
 import { cloneConfigWithResolutionFacts } from "../../../config/resolution-facts.js";
 import type { ConfigFileSnapshot, OpenClawConfig } from "../../../config/types.openclaw.js";
+import { resolvePluginDoctorProviderRenames } from "../../../plugins/doctor-contract-registry.js";
+import { withPreparedPluginSetupRead } from "../../../plugins/plugin-setup-module.js";
 import { migratePluginConfigId } from "../../../plugins/update-config.js";
 import { protectActiveAuthProfileConfig } from "../../doctor-auth-profile-config.js";
 import { stripUnknownConfigKeys } from "../../doctor-config-analysis.js";
-import type { DoctorConfigMutationState } from "./config-mutation-state.js";
+import {
+  applyDoctorConfigMutation,
+  type DoctorConfigMutationState,
+} from "./config-mutation-state.js";
 import {
   classifyOtelGrpcMigrationOwnership,
   containsAuthoredInclude,
 } from "./include-migration-ownership.js";
 import type { InstalledPluginIdRecovery } from "./installed-plugin-id-recovery.js";
-import { applyLegacyDoctorMigrations } from "./legacy-config-compat.js";
+import {
+  applyLegacyDoctorMigrations,
+  type LegacyDoctorMigrationOptions,
+} from "./legacy-config-compat.js";
 import { migrateLegacyConfig } from "./legacy-config-migrate.js";
+import { applyProviderRenames, planProviderRenames } from "./provider-rename.js";
 
-/** Apply legacy config migrations and update preview/fix state for doctor config flow. */
+export async function collectAdditionalPluginIssueLines(
+  snapshot: ConfigFileSnapshot,
+): Promise<string[]> {
+  const { findDoctorLegacyConfigIssues } = await import("./legacy-config-issues.js");
+  const issues = await withPreparedPluginSetupRead(() =>
+    findDoctorLegacyConfigIssues(snapshot.parsed, snapshot.parsed),
+  );
+  const seen = new Set(snapshot.legacyIssues.map((issue) => `${issue.path}:${issue.message}`));
+  return issues.flatMap(({ path, message }) => {
+    const key = `${path}:${message}`;
+    if (seen.has(key)) {
+      return [];
+    }
+    seen.add(key);
+    return [`- ${path}: ${message}`];
+  });
+}
+
 export function applyLegacyCompatibilityStep(params: {
   snapshot: ConfigFileSnapshot;
   state: DoctorConfigMutationState;
@@ -100,16 +125,6 @@ export function applyLegacyCompatibilityStep(params: {
       params.snapshot.sourceConfig,
     );
 
-  const destructive = new Set<string>();
-  if (migrationCandidate) {
-    // Compare pre-normalization resolved values, not literal env/include templates.
-    collectDestructiveChanges(
-      params.snapshot.sourceConfigBeforeMigrations ?? params.snapshot.sourceConfig,
-      migrationCandidate,
-      [],
-      destructive,
-    );
-  }
   return {
     state: {
       // Keep migrated previews in memory; confirmation controls persistence.
@@ -127,46 +142,101 @@ export function applyLegacyCompatibilityStep(params: {
     },
     issueLines: [...issueLines, ...(warnings ?? [])],
     changeLines: changes,
-    removedPaths: [...destructive].map((key) => parseConfigPathKey(key)),
+    removedPaths: migrationCandidate
+      ? resolveDestructiveConfigPaths(
+          params.snapshot.sourceConfigBeforeMigrations ??
+            (hasAuthoredIncludes ? params.snapshot.sourceConfig : params.snapshot.parsed),
+          migrationCandidate,
+        )
+      : [],
     partiallyValid: partiallyValid === true ? true : undefined,
   };
 }
 
-/** Strip unknown config keys while preserving active auth profile settings. */
-export function applyUnknownConfigKeyStep(params: {
+/** Retire heartbeat data before removing unknown configuration keys. */
+export async function applyRetiredConfigStep(params: {
   state: DoctorConfigMutationState;
   shouldRepair: boolean;
   doctorFixCommand: string;
-}): {
-  state: DoctorConfigMutationState;
-  removed: string[];
-  removedPaths: ConfigPath[];
-  repairs: string[];
-  warnings: string[];
-} {
-  const unknown = stripUnknownConfigKeys(params.state.candidate);
+  sourceConfig: OpenClawConfig;
+  emitChanges: (changeLines: readonly string[]) => void;
+  preflight?: {
+    heartbeatMigrationDeferred?: true;
+    cronStoreSelectionUnresolved?: true;
+  };
+}): Promise<{ state: DoctorConfigMutationState; removedPaths: ConfigPath[] }> {
+  let state = params.state;
+  let removedPaths: ConfigPath[] = [];
+  if (params.preflight?.heartbeatMigrationDeferred) {
+    return { state, removedPaths };
+  }
+  if (params.shouldRepair && !params.preflight?.cronStoreSelectionUnresolved) {
+    const { tryProjectRetiredHeartbeatConfig } = await import("../../doctor-heartbeat-legacy.js");
+    const { retireHeartbeatWithDoctor } = await import("../../doctor-heartbeat-retirement.js");
+    const retiredConfig = tryProjectRetiredHeartbeatConfig(state.candidate)
+      ? await retireHeartbeatWithDoctor(state.candidate)
+      : undefined;
+    if (retiredConfig && JSON.stringify(retiredConfig) !== JSON.stringify(state.candidate)) {
+      removedPaths = resolveDestructiveConfigPaths(state.candidate, retiredConfig);
+      const mutation = {
+        config: retiredConfig,
+        changes: ["Retired heartbeat configuration after ordinary automation data was verified."],
+      };
+      params.emitChanges(mutation.changes);
+      state = applyDoctorConfigMutation({
+        state,
+        mutation,
+        shouldRepair: params.shouldRepair,
+        fixHint: `Run "${params.doctorFixCommand}" to finish the heartbeat migration.`,
+      });
+    }
+  }
+
+  const unknown = stripUnknownConfigKeys(
+    state.candidate,
+    getDeferredPluginMigrationConfigFacts(params.sourceConfig)?.flatMap((pending) =>
+      (pending.configPaths ?? []).concat(pending.validationExcludedPaths ?? []),
+    ),
+  );
   if (unknown.removed.length === 0) {
-    return { state: params.state, removed: [], removedPaths: [], repairs: [], warnings: [] };
+    return { state, removedPaths };
   }
   const protectedAuth = protectActiveAuthProfileConfig({
-    before: params.state.candidate,
+    before: state.candidate,
     after: unknown.config,
   });
+  state = applyDoctorConfigMutation({
+    state,
+    mutation: { config: protectedAuth.config, changes: unknown.removed },
+    shouldRepair: params.shouldRepair,
+    fixHint: `Run "${params.doctorFixCommand}" to remove these keys.`,
+  });
+  const lines = [
+    ...unknown.removed.map((pathLocal) => `- ${pathLocal}`),
+    ...protectedAuth.repairs.map((change) => `- ${change}`),
+  ];
+  if (params.shouldRepair) {
+    params.emitChanges(lines);
+  } else {
+    note(lines.join("\n"), "Unknown config keys");
+  }
+  if (protectedAuth.warnings.length > 0) {
+    note(protectedAuth.warnings.join("\n"), "Doctor warnings");
+  }
+  return { state, removedPaths: [...removedPaths, ...unknown.removedPaths] };
+}
 
-  return {
-    state: {
-      cfg: params.shouldRepair ? protectedAuth.config : params.state.cfg,
-      candidate: protectedAuth.config,
-      pendingChanges: true,
-      fixHints: params.shouldRepair
-        ? params.state.fixHints
-        : [...params.state.fixHints, `Run "${params.doctorFixCommand}" to remove these keys.`],
-    },
-    removed: unknown.removed,
-    removedPaths: unknown.removedPaths ?? [],
-    repairs: protectedAuth.repairs,
-    warnings: protectedAuth.warnings,
-  };
+export function doctorWriteAuthority(
+  shouldWrite: boolean,
+  ...migrationPaths: ConfigPath[][]
+): { allowConfigSizeDropOnWrite?: true; authorizedDestructivePaths?: ConfigPath[] } {
+  if (!shouldWrite) {
+    return {};
+  }
+  const authorizedDestructivePaths = migrationPaths.flat();
+  return authorizedDestructivePaths.length > 0
+    ? { allowConfigSizeDropOnWrite: true, authorizedDestructivePaths }
+    : {};
 }
 
 export type DoctorConfigReferenceSource = {
@@ -198,6 +268,8 @@ function retainValuePreservingMigrationRefs(
 ): unknown {
   const values = new Map<string, unknown>();
   const ambiguous = new Set<string>();
+  const resolvedEntry = (resolved: unknown, key: string): unknown =>
+    asOptionalObjectRecord(resolved)?.[key];
   const collect = (authored: unknown, resolved: unknown): void => {
     if (typeof authored === "string" && /\$\{[A-Z_][A-Z0-9_]*\}/.test(authored)) {
       if (values.has(authored) && !isDeepStrictEqual(values.get(authored), resolved)) {
@@ -206,12 +278,7 @@ function retainValuePreservingMigrationRefs(
       values.set(authored, resolved);
     } else if (authored && typeof authored === "object") {
       for (const [key, value] of Object.entries(authored)) {
-        collect(
-          value,
-          resolved && typeof resolved === "object"
-            ? (resolved as Record<string, unknown>)[key] // SAFETY: non-null object; indexed values remain unknown.
-            : undefined,
-        );
+        collect(value, resolvedEntry(resolved, key));
       }
     }
   };
@@ -235,12 +302,7 @@ function retainValuePreservingMigrationRefs(
       return Object.fromEntries(
         Object.entries(authored).map(([key, value]) => [
           key,
-          retain(
-            value,
-            resolved && typeof resolved === "object"
-              ? (resolved as Record<string, unknown>)[key] // SAFETY: non-null object; indexed values remain unknown.
-              : undefined,
-          ),
+          retain(value, resolvedEntry(resolved, key)),
         ]),
       );
     }
@@ -256,20 +318,20 @@ export function restoreDoctorConfigEnvRefs(
   explicitSetPaths?: readonly (readonly string[])[],
   migrationOptions: {
     appliedPluginIdMigrations?: Readonly<Record<string, string>>;
+    pluginCompatibility?: LegacyDoctorMigrationOptions["pluginCompatibility"];
   } = {},
 ): OpenClawConfig {
   if (!source) {
     return candidate;
   }
   // Both views use the original resolved roster identity, including escaped-id facts.
-  const canonicalAuthored = projectAuthoredAgentRosterForWrite({
-    rootAuthoredConfig: source.authored,
-    sourceConfigBeforeMigrations: source.resolved,
-  });
-  const canonicalResolved = projectAuthoredAgentRosterForWrite({
-    rootAuthoredConfig: source.resolved,
-    sourceConfigBeforeMigrations: source.resolved,
-  });
+  const projectRoster = (rootAuthoredConfig: OpenClawConfig) =>
+    projectAuthoredAgentRosterForWrite({
+      rootAuthoredConfig,
+      sourceConfigBeforeMigrations: source.resolved,
+    });
+  const canonicalAuthored = coerceConfig(projectRoster(source.authored));
+  const canonicalResolved = coerceConfig(projectRoster(source.resolved));
   const unchanged = restoreEnvVarRefsFromResolved(
     candidate,
     canonicalAuthored,
@@ -279,11 +341,19 @@ export function restoreDoctorConfigEnvRefs(
   const options = {
     sourceConfigBeforeMigrations: source.resolved,
     context: { authoredRaw: source.parsed, resolvedRaw: source.resolved },
+    pluginCompatibility: migrationOptions.pluginCompatibility,
   };
-  const migratedAuthored = applyLegacyDoctorMigrations(canonicalAuthored, options);
-  const migratedResolved = applyLegacyDoctorMigrations(canonicalResolved, options);
-  const authoredView = migratedAuthored.next ?? canonicalAuthored;
-  const resolvedView = migratedResolved.next ?? canonicalResolved;
+  // Replay the resolved routing decision on authored templates before plugin cleanup.
+  const providerRenames = planProviderRenames(
+    canonicalResolved,
+    resolvePluginDoctorProviderRenames({ config: canonicalResolved }),
+  );
+  const authoredProviderConfig = applyProviderRenames(canonicalAuthored, providerRenames).config;
+  const migratedAuthored = applyLegacyDoctorMigrations(authoredProviderConfig, options);
+  const resolvedProviderConfig = applyProviderRenames(canonicalResolved, providerRenames).config;
+  const migratedResolved = applyLegacyDoctorMigrations(resolvedProviderConfig, options);
+  const authoredView = migratedAuthored.next ?? authoredProviderConfig;
+  const resolvedView = migratedResolved.next ?? resolvedProviderConfig;
   if (!isRecord(authoredView) || !isRecord(resolvedView)) {
     throw new Error("Doctor reference migrations must preserve config object roots.");
   }

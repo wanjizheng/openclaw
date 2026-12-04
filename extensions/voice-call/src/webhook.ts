@@ -1,9 +1,10 @@
 import http from "node:http";
 import { URL } from "node:url";
+import { promisify } from "node:util";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
 import type { PluginLogger, PluginServiceSchedulerV1 } from "openclaw/plugin-sdk/plugin-entry";
-import { resolveConfiguredCapabilityProvider } from "openclaw/plugin-sdk/provider-selection-runtime";
+import { resolveConfiguredCapabilityProviderAsync } from "openclaw/plugin-sdk/provider-selection-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   createWebhookInFlightLimiter,
@@ -18,38 +19,30 @@ import {
   sendHttpRequestRejection,
 } from "../api.js";
 import type { OpenClawPluginApi } from "../api.js";
-import { isAllowlistedCaller, normalizePhoneNumber } from "./allowlist.js";
 import {
-  normalizeVoiceCallConfig,
   resolveVoiceCallEffectiveConfig,
   resolveVoiceCallNumberRouteKeyForCall,
   type VoiceCallConfig,
 } from "./config.js";
 import { getHeader } from "./http-headers.js";
-import { HybridCrHandler } from "./hybrid/cr-handler.js";
-import { buildResumeRelayTwiml } from "./hybrid/twiml.js";
 import type { CallManager } from "./manager.js";
 import type { MediaStreamConfig } from "./media-stream.js";
 import { MediaStreamHandler } from "./media-stream.js";
 import type { VoiceCallProvider } from "./providers/base.js";
-import { isProviderStatusTerminal } from "./providers/shared/call-status.js";
 import type { TwilioProvider } from "./providers/twilio.js";
 import { normalizeProxyIp, resolveForwardedClientIp } from "./proxy-ip.js";
 import { resolveCallAgentId } from "./resolve-call-agent-id.js";
 import type { CallRecord, NormalizedEvent, WebhookContext } from "./types.js";
 import type { WebhookResponsePayload } from "./webhook.types.js";
+import { HybridTwilioWebhook } from "./webhook/hybrid-twilio.js";
 import type { RealtimeCallHandler } from "./webhook/realtime-handler.js";
 import {
-  buildRealtimeRejectedTwiML,
-  buildTwilioReplayTwiML,
-  normalizeWebhookResponse,
-  WebhookResponseCache,
-} from "./webhook/response-cache.js";
+  acceptRealtimeInboundRequest,
+  getRealtimeTwimlParams,
+} from "./webhook/realtime-inbound-admission.js";
+import { normalizeWebhookResponse, WebhookResponseCache } from "./webhook/response-cache.js";
 import { startStaleCallReaper } from "./webhook/stale-call-reaper.js";
-import {
-  StreamDisconnectGrace,
-  type StreamDisconnectLifecycle,
-} from "./webhook/stream-disconnect-grace.js";
+import { StreamDisconnectGrace } from "./webhook/stream-disconnect-grace.js";
 import { appendRecentTalkEventMetadata } from "./webhook/talk-event-metadata.js";
 
 const MAX_WEBHOOK_BODY_BYTES = WEBHOOK_BODY_READ_DEFAULTS.preAuth.maxBytes;
@@ -68,6 +61,14 @@ function buildRequestUrl(requestUrl: string | undefined): URL {
   return new URL(requestUrl ?? "/", "http://localhost");
 }
 
+function buildTwilioResponse(content = ""): WebhookResponsePayload {
+  return {
+    statusCode: 200,
+    headers: { "Content-Type": "text/xml" },
+    body: `<?xml version="1.0" encoding="UTF-8"?><Response>${content}</Response>`,
+  };
+}
+
 export class VoiceCallWebhookServer {
   private server: http.Server | null = null;
   private listeningUrl: string | null = null;
@@ -84,6 +85,7 @@ export class VoiceCallWebhookServer {
   private readonly streamSpeechGenerations = new WeakMap<CallRecord, symbol>();
   private realtimeHandler: RealtimeCallHandler | null = null;
   private readonly replayResponses: WebhookResponseCache;
+  private readonly hybridTwilio?: HybridTwilioWebhook;
 
   constructor(
     private readonly scheduler: PluginServiceSchedulerV1,
@@ -91,15 +93,19 @@ export class VoiceCallWebhookServer {
     private readonly manager: CallManager,
     private readonly provider: VoiceCallProvider,
     private readonly coreConfig?: OpenClawConfig,
-    private readonly fullConfig?: OpenClawConfig,
     private readonly agentRuntime?: OpenClawPluginApi["runtime"]["agent"],
     logger?: PluginLogger,
   ) {
-    this.config = normalizeVoiceCallConfig(config);
+    this.config = config;
     this.replayResponses = new WebhookResponseCache(provider.name);
     if (provider.name === "twilio" && this.config.streaming.hybridMode) {
       // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
-      (provider as TwilioProvider).hybridCr.bind((sid) => manager.getCallByProviderCallId(sid));
+      this.hybridTwilio = new HybridTwilioWebhook(
+        provider as TwilioProvider,
+        manager,
+        scheduler,
+        config.streaming.crPath,
+      );
     }
     const rawLogger = logger ?? {
       info: console.log,
@@ -156,21 +162,20 @@ export class VoiceCallWebhookServer {
     this.realtimeHandler = handler;
   }
 
-  getStreamDisconnectLifecycle(): StreamDisconnectLifecycle {
+  getStreamDisconnectLifecycle(): StreamDisconnectGrace {
     return this.streamDisconnectGrace;
   }
 
   private resolveMediaStreamClientIp(request: http.IncomingMessage): string | undefined {
     const remoteIp = request.socket.remoteAddress ?? undefined;
-    const trustedProxyIPs = this.config.webhookSecurity.trustedProxyIPs.filter(Boolean);
     const normalizedTrustedProxyIps = new Set(
-      trustedProxyIPs.map((ip) => normalizeProxyIp(ip)).filter((ip): ip is string => Boolean(ip)),
+      this.config.webhookSecurity.trustedProxyIPs
+        .map((ip) => normalizeProxyIp(ip))
+        .filter((ip): ip is string => Boolean(ip)),
     );
     const normalizedRemoteIp = normalizeProxyIp(remoteIp);
     const fromTrustedProxy =
-      normalizedTrustedProxyIps.size > 0 &&
-      normalizedRemoteIp !== undefined &&
-      normalizedTrustedProxyIps.has(normalizedRemoteIp);
+      normalizedRemoteIp !== undefined && normalizedTrustedProxyIps.has(normalizedRemoteIp);
     const shouldTrustForwardingHeaders =
       this.config.webhookSecurity.trustForwardingHeaders && fromTrustedProxy;
 
@@ -191,13 +196,10 @@ export class VoiceCallWebhookServer {
       return false;
     }
 
-    const mode = (call.metadata?.mode as string | undefined) ?? "conversation";
-    if (mode !== "conversation") {
-      return false;
-    }
-
-    const initialMessage = normalizeOptionalString(call.metadata?.initialMessage) ?? "";
-    return initialMessage.length > 0;
+    return (
+      (call.metadata?.mode ?? "conversation") === "conversation" &&
+      Boolean(normalizeOptionalString(call.metadata?.initialMessage))
+    );
   }
 
   private getCurrentStream(providerCallId: string, streamSid: string) {
@@ -234,10 +236,10 @@ export class VoiceCallWebhookServer {
 
   private async initializeMediaStreaming(): Promise<void> {
     const streaming = this.config.streaming;
-    const pluginConfig = this.fullConfig ?? this.coreConfig ?? undefined;
+    const pluginConfig = this.coreConfig;
     const { getRealtimeTranscriptionProvider, listRealtimeTranscriptionProviders } =
       await loadRealtimeTranscriptionRuntime();
-    const resolution = resolveConfiguredCapabilityProvider({
+    const resolution = await resolveConfiguredCapabilityProviderAsync({
       configuredProviderId: streaming.provider,
       providerConfigs: streaming.providers,
       cfg: pluginConfig,
@@ -248,27 +250,22 @@ export class VoiceCallWebhookServer {
         listRealtimeTranscriptionProviders(pluginConfig, Object.keys(streaming.providers)),
       resolveProviderConfig: ({ provider, cfg, rawConfig }) =>
         provider.resolveConfig?.({ cfg, rawConfig }) ?? rawConfig,
-      isProviderConfigured: ({ provider, cfg, providerConfig }) =>
-        provider.isConfigured({ cfg, providerConfig }),
+      isProviderConfigured: ({ provider, ...ctx }) =>
+        provider.isConfiguredAsync
+          ? provider.isConfiguredAsync(ctx)
+          : (provider.isConfigured?.(ctx) ?? false),
     });
-    if (!resolution.ok && resolution.code === "missing-configured-provider") {
-      this.logger.warn(
-        `Streaming enabled but realtime transcription provider "${resolution.configuredProviderId}" is not registered`,
-      );
-      return;
-    }
-    if (!resolution.ok && resolution.code === "no-registered-provider") {
-      this.logger.warn("Streaming enabled but no realtime transcription provider is registered");
-      return;
-    }
     if (!resolution.ok) {
       this.logger.warn(
-        `Streaming enabled but provider "${resolution.provider?.id}" is not configured`,
+        resolution.code === "missing-configured-provider"
+          ? `Streaming enabled but realtime transcription provider "${resolution.configuredProviderId}" is not registered`
+          : resolution.code === "no-registered-provider"
+            ? "Streaming enabled but no realtime transcription provider is registered"
+            : `Streaming enabled but provider "${resolution.provider?.id}" is not configured`,
       );
       return;
     }
-    const provider = resolution.provider;
-    const providerConfig = resolution.providerConfig;
+    const { provider, providerConfig } = resolution;
 
     const streamConfig: MediaStreamConfig = {
       transcriptionProvider: provider,
@@ -310,8 +307,7 @@ export class VoiceCallWebhookServer {
           return;
         }
         const { call } = current;
-        const suppressBargeIn = this.shouldSuppressBargeInForInitialMessage(call);
-        if (suppressBargeIn) {
+        if (this.shouldSuppressBargeInForInitialMessage(call)) {
           this.logger.info(
             `Ignoring barge transcript while initial message is still playing (${providerCallId})`,
           );
@@ -400,21 +396,6 @@ export class VoiceCallWebhookServer {
     this.logger.info("Media streaming initialized");
   }
 
-  private crHandler: HybridCrHandler | null = null;
-
-  private ensureCrHandler(): HybridCrHandler {
-    if (!this.crHandler) {
-      this.crHandler = new HybridCrHandler({
-        manager: this.manager,
-        scheduler: this.scheduler,
-        // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
-        admission: (this.provider as TwilioProvider).hybridCr,
-        speakInitialMessage: (sid) => this.manager.speakInitialMessage(sid),
-      });
-    }
-    return this.crHandler;
-  }
-
   async start(): Promise<string> {
     if (this.stopPromise) {
       await this.stopPromise;
@@ -446,41 +427,12 @@ export class VoiceCallWebhookServer {
 
       if (this.realtimeHandler || this.mediaStreamHandler) {
         this.server.on("upgrade", (request, socket, head) => {
-          if (this.realtimeHandler && this.isRealtimeWebSocketUpgrade(request)) {
+          const path = this.getUpgradePathname(request);
+          if (this.realtimeHandler && this.isRealtimeWebSocketUpgrade(path)) {
             this.realtimeHandler.handleWebSocketUpgrade(request, socket, head);
             return;
           }
-          const path = this.getUpgradePathname(request);
-          if (
-            this.config.streaming.hybridMode &&
-            this.provider.name === "twilio" &&
-            path === this.config.streaming.crPath
-          ) {
-            // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
-            const origin = (this.provider as TwilioProvider).getPublicUrl();
-            if (
-              !origin ||
-              this.scheduler.signal.aborted ||
-              !this.provider.verifyWebhook({
-                headers: request.headers,
-                rawBody: "",
-                url: new URL(request.url ?? "/", origin).toString(),
-                method: "GET",
-                remoteAddress: request.socket.remoteAddress,
-              }).ok
-            ) {
-              rejectWebSocketUpgrade(socket, { status: 401 });
-              return;
-            }
-            // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
-            const admission = (this.provider as TwilioProvider).hybridCr.claim(
-              new URL(request.url ?? "/", origin),
-            );
-            if (!admission) {
-              rejectWebSocketUpgrade(socket, { status: 401 });
-              return;
-            }
-            this.ensureCrHandler().handleUpgrade(request, socket, head, admission);
+          if (this.hybridTwilio?.handleUpgrade(path, request, socket, head)) {
             return;
           }
           if (
@@ -533,26 +485,9 @@ export class VoiceCallWebhookServer {
     }
 
     const server = this.server;
-    const serverClosePromise = new Promise<void>((resolve, reject) => {
-      if (!server) {
-        resolve();
-        return;
-      }
-      server.close((error) => {
-        if (error) {
-          reject(error);
-          return;
-        }
-        resolve();
-      });
-    });
+    const serverClosePromise = server ? promisify(server.close.bind(server))() : Promise.resolve();
     this.startPromise = null;
-    this.crHandler?.close();
-    this.crHandler = null;
-    if (this.provider.name === "twilio" && this.config.streaming.hybridMode) {
-      // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
-      (this.provider as TwilioProvider).hybridCr.invalidateAll();
-    }
+    this.hybridTwilio?.close();
     this.streamDisconnectGrace.close();
     const reaperStopped = this.stopStaleCallReaper?.();
     this.stopStaleCallReaper = null;
@@ -566,8 +501,7 @@ export class VoiceCallWebhookServer {
         this.realtimeHandler?.close(serverClosePromise) ?? Promise.resolve(),
       ]);
 
-      this.crHandler?.close();
-      this.crHandler = null;
+      this.hybridTwilio?.close();
       this.streamDisconnectGrace.close();
       if (this.server === server) {
         this.server = null;
@@ -612,7 +546,11 @@ export class VoiceCallWebhookServer {
     const payload = await this.runWebhookPipeline(req, webhookPath, res);
     // A body-limit rejection already wrote its answer through the transport owner.
     if (payload) {
-      this.writeWebhookResponse(res, payload);
+      res.statusCode = payload.statusCode;
+      for (const [key, value] of Object.entries(payload.headers ?? {})) {
+        res.setHeader(key, value);
+      }
+      res.end(payload.body);
     }
   }
 
@@ -717,57 +655,14 @@ export class VoiceCallWebhookServer {
           return cachedResponse;
         }
         if (this.provider.name === "twilio") {
-          return buildTwilioReplayTwiML();
+          return buildTwilioResponse();
         }
       }
 
       const buildResponse = async (): Promise<WebhookResponsePayload> => {
-        if (
-          this.config.streaming.hybridMode &&
-          this.provider.name === "twilio" &&
-          ctx.query?.crAction
-        ) {
-          const sid = new URLSearchParams(ctx.rawBody).get("CallSid") ?? "";
-          const cr = !this.scheduler.signal.aborted
-            ? // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
-              (this.provider as TwilioProvider).reconnectHybridRelay(new URL(ctx.url), sid)
-            : null;
-          return cr
-            ? {
-                statusCode: 200,
-                headers: { "Content-Type": "application/xml" },
-                body: buildResumeRelayTwiml(cr),
-              }
-            : { statusCode: 410, body: "Relay connection is no longer current" };
-        }
-        if (
-          this.config.streaming.hybridMode &&
-          this.provider.name === "twilio" &&
-          ctx.query?.playAction === "1"
-        ) {
-          const sid = new URLSearchParams(ctx.rawBody).get("CallSid") ?? "";
-          const call = this.manager.getCallByProviderCallId(sid);
-          if (
-            !call ||
-            call.callId !== ctx.query.callId ||
-            typeof ctx.query.playToken !== "string" ||
-            typeof ctx.query.playStep !== "string" ||
-            !/^\d+$/.test(ctx.query.playStep) ||
-            this.scheduler.signal.aborted
-          ) {
-            return { statusCode: 410, body: "Call or playback is no longer active" };
-          }
-          return {
-            statusCode: 200,
-            headers: { "Content-Type": "application/xml" },
-            // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
-            body: (this.provider as TwilioProvider).handlePlayNextAction(
-              sid,
-              call.callId,
-              ctx.query.playToken,
-              Number(ctx.query.playStep),
-            ),
-          };
+        const hybridAction = this.hybridTwilio?.handleAction(ctx);
+        if (hybridAction) {
+          return hybridAction;
         }
         const initialTwiML = this.provider.consumeInitialTwiML?.(ctx);
         if (initialTwiML !== undefined && initialTwiML !== null) {
@@ -782,37 +677,47 @@ export class VoiceCallWebhookServer {
           };
         }
 
-        const realtimeParams = this.getRealtimeTwimlParams(ctx);
+        const realtimeParams =
+          this.realtimeHandler && this.provider.name === "twilio"
+            ? getRealtimeTwimlParams(ctx)
+            : null;
         if (realtimeParams) {
+          const callSid = realtimeParams.get("CallSid")?.trim();
+          if (!callSid) {
+            return buildTwilioResponse('<Reject reason="rejected" />');
+          }
           const direction = realtimeParams.get("Direction");
           const isInboundRealtimeRequest = !direction || direction === "inbound";
           if (
             isInboundRealtimeRequest &&
-            !this.shouldAcceptRealtimeInboundRequest(realtimeParams)
+            !(await acceptRealtimeInboundRequest({
+              request: ctx,
+              form: realtimeParams,
+              verifiedRequestKey: verification.verifiedRequestKey,
+              config: this.config,
+              manager: this.manager,
+              provider: this.provider,
+              processEvents: (events) => this.processParsedEvents(events),
+            }))
           ) {
             this.logger.info("Realtime inbound call rejected before stream setup");
-            return buildRealtimeRejectedTwiML();
+            return buildTwilioResponse('<Reject reason="rejected" />');
           }
           this.logger.info(
             `Serving realtime TwiML for Twilio call ${realtimeParams.get("CallSid") ?? "unknown"} (direction=${direction ?? "unknown"})`,
           );
-          return this.realtimeHandler!.buildTwiMLPayload(req, realtimeParams);
+          return this.realtimeHandler!.buildTwiMLPayload(req, realtimeParams, callSid);
         }
 
-        const parsed = this.provider.parseWebhookEvent(ctx, {
-          verifiedRequestKey: verification.verifiedRequestKey,
-        });
+        const parseOptions = { verifiedRequestKey: verification.verifiedRequestKey };
+        const parsed =
+          this.hybridTwilio?.parseEvent(ctx, parseOptions) ??
+          this.provider.parseWebhookEvent(ctx, parseOptions);
         if (!isReplay && (await this.processParsedEvents(parsed.events))) {
           verification.releaseReplay?.();
         }
 
-        if (this.config.streaming.hybridMode && this.provider.name === "twilio") {
-          // Inbound manager IDs are allocated while processing events. Issue only after exact admission.
-          // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
-          parsed.providerResponseBody = (this.provider as TwilioProvider).generateTwimlResponse(
-            ctx,
-          );
-        }
+        this.hybridTwilio?.completeResponse(ctx, parsed);
         return normalizeWebhookResponse(parsed);
       };
 
@@ -824,8 +729,7 @@ export class VoiceCallWebhookServer {
         verification.verifiedRequestKey,
         buildResponse,
         verification.releaseReplay,
-        this.provider.name === "twilio" &&
-          this.config.streaming.hybridMode &&
+        this.hybridTwilio &&
           !this.config.skipSignatureVerification &&
           typeof ctx.query?.crAction === "string" &&
           ctx.query.crAction.length > 0
@@ -872,78 +776,26 @@ export class VoiceCallWebhookServer {
     }
   }
 
-  private isRealtimeWebSocketUpgrade(req: http.IncomingMessage): boolean {
-    try {
-      const pathname = buildRequestUrl(req.url).pathname;
-      const pattern = this.realtimeHandler?.getStreamPathPattern();
-      if (!pattern) {
-        return false;
-      }
-      const normalizedPattern = normalizeWebhookPath(pattern);
-      const normalizedPathname = normalizeWebhookPath(pathname);
-      if (normalizedPattern === "/") {
-        return true;
-      }
-      return (
-        normalizedPathname === normalizedPattern ||
-        normalizedPathname.startsWith(`${normalizedPattern}/`)
-      );
-    } catch {
+  private isRealtimeWebSocketUpgrade(pathname: string | null): boolean {
+    const pattern = this.realtimeHandler?.getStreamPathPattern();
+    if (pathname === null || !pattern) {
       return false;
     }
-  }
-
-  private getRealtimeTwimlParams(ctx: WebhookContext): URLSearchParams | null {
-    if (!this.realtimeHandler || this.provider.name !== "twilio") {
-      return null;
+    const normalizedPattern = normalizeWebhookPath(pattern);
+    const normalizedPathname = normalizeWebhookPath(pathname);
+    if (normalizedPattern === "/") {
+      return true;
     }
-
-    const params = new URLSearchParams(ctx.rawBody);
-    const direction = params.get("Direction");
-    const isSupportedDirection =
-      !direction || direction === "inbound" || direction.startsWith("outbound");
-    if (!isSupportedDirection) {
-      return null;
-    }
-
-    if (ctx.query?.type === "status") {
-      return null;
-    }
-
-    const callStatus = params.get("CallStatus");
-    if (callStatus && isProviderStatusTerminal(callStatus)) {
-      return null;
-    }
-
-    // Initial TwiML fetches without gathered input may enter realtime handling.
-    // Replay checks run before this helper so retries cannot mint new stream tokens.
-    return !params.get("SpeechResult") && !params.get("Digits") ? params : null;
-  }
-
-  private shouldAcceptRealtimeInboundRequest(params: URLSearchParams): boolean {
-    switch (this.config.inboundPolicy) {
-      case "open":
-        return true;
-      case "allowlist":
-      case "pairing":
-        return isAllowlistedCaller(
-          normalizePhoneNumber(params.get("From") ?? undefined),
-          this.config.allowFrom,
-        );
-      default:
-        return false;
-    }
+    return (
+      normalizedPathname === normalizedPattern ||
+      normalizedPathname.startsWith(`${normalizedPattern}/`)
+    );
   }
 
   private async processParsedEvents(events: NormalizedEvent[]): Promise<boolean> {
     let replayable = false;
     for (const event of events) {
-      try {
-        replayable = (await this.processEventWithAutoResponse(event)) || replayable;
-      } catch (err) {
-        this.logger.error(`Error processing event ${event.type}: ${String(err)}`);
-        throw err;
-      }
+      replayable = (await this.processEventWithAutoResponse(event)) || replayable;
     }
     return replayable;
   }
@@ -959,7 +811,7 @@ export class VoiceCallWebhookServer {
     if (result.waiterResolved || (isCurrent && !isCurrent())) {
       return false;
     }
-    const callMode = result.call.metadata?.mode as string | undefined;
+    const callMode = result.call.metadata?.mode;
     if (result.call.direction !== "inbound" && callMode !== "conversation") {
       return false;
     }
@@ -972,16 +824,6 @@ export class VoiceCallWebhookServer {
     return false;
   }
 
-  private writeWebhookResponse(res: http.ServerResponse, payload: WebhookResponsePayload): void {
-    res.statusCode = payload.statusCode;
-    if (payload.headers) {
-      for (const [key, value] of Object.entries(payload.headers)) {
-        res.setHeader(key, value);
-      }
-    }
-    res.end(payload.body);
-  }
-
   private async handleInboundResponse(callId: string, userMessage: string): Promise<void> {
     this.logger.info(`Auto-responding to inbound call ${callId} chars=${userMessage.length}`);
 
@@ -991,21 +833,14 @@ export class VoiceCallWebhookServer {
       return;
     }
 
-    if (!this.coreConfig) {
-      this.logger.warn("Core config missing; skipping auto-response");
-      return;
-    }
-    if (!this.agentRuntime) {
-      this.logger.warn("Agent runtime missing; skipping auto-response");
+    if (!this.coreConfig || !this.agentRuntime) {
+      this.logger.warn("Core config or agent runtime missing; skipping auto-response");
       return;
     }
 
     const response = this.manager.createAutoResponseGuard(call);
+    let delivered = false;
     const speakResponse = async (text: string): Promise<boolean> => {
-      if (!response.isCurrent()) {
-        this.logger.info(`Discarding superseded automatic reply ${callId}`);
-        return false;
-      }
       this.logger.info(`AI response queued ${callId} chars=${text.length}`);
       const marker = /\[END_CALL\]/i.test(text);
       const farewell =
@@ -1018,6 +853,7 @@ export class VoiceCallWebhookServer {
         listenAfterPlayback: !endCall,
         isCurrent: response.isCurrent,
       });
+      delivered ||= result.success;
       return result.success;
     };
     try {
@@ -1043,8 +879,7 @@ export class VoiceCallWebhookServer {
       });
 
       if (result.error) {
-        this.logger.error(`Response generation error: ${result.error}`);
-        return;
+        throw new Error(result.error);
       }
 
       if (result.text && !result.deliveredEarly) {
@@ -1052,6 +887,9 @@ export class VoiceCallWebhookServer {
       }
     } catch (err) {
       this.logger.error(`Auto-response error: ${String(err)}`);
+      if (!delivered) {
+        await speakResponse("Sorry, I hit a problem working out a response. Please try again.");
+      }
     } finally {
       response.release();
     }

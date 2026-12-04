@@ -263,8 +263,10 @@ def cli(plan, *args, capture=False, update_phase=None):
         env["OPENCLAW_UPDATE_PARENT_SUPPORTS_DOCTOR_CONFIG_WRITE"] = "1"
         env["OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_SERVICE_REPAIR"] = "0"
         env["OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_ACTIVATION"] = "0"
-        env["OPENCLAW_UPDATE_POST_CORE_CONVERGENCE" if update_phase == "post-core"
-            else "OPENCLAW_UPDATE_IN_PROGRESS"] = "1"
+        env["OPENCLAW_UPDATE_IN_PROGRESS"] = "1"
+        env["OPENCLAW_UPDATE_DEFER_CONFIGURED_PLUGIN_INSTALL_REPAIR"] = "1"
+        if update_phase == "post-core":
+            env["OPENCLAW_UPDATE_POST_CORE_CONVERGENCE"] = "1"
     return run([plan["nodeExecutable"], str(entry), *args], env=env, capture=capture)
 
 def find_plugin(value, plugin_id):
@@ -326,6 +328,12 @@ def validate_plugin_files(plan, record, role, receipt):
             raise ReleaseError(f"Installed {role} file changed: {relative}")
     return root
 
+def validate_candidate_config(plan):
+    validation = json.loads(cli(plan, "config", "validate", "--json", capture=True))
+    if not isinstance(validation, dict) or validation.get("valid") is not True:
+        raise ReleaseError("Candidate configuration failed validation.")
+
+
 def validate_runtime(plan, receipt):
     installed = Path(plan["prefix"]) / "lib/node_modules/openclaw"
     if read_json(installed / "package.json")["version"] != receipt["version"]:
@@ -340,9 +348,7 @@ def validate_runtime(plan, receipt):
         raise ReleaseError("Installed core build identity mismatch.")
     if receipt["version"] not in cli(plan, "--version", capture=True).split():
         raise ReleaseError("CLI version mismatch.")
-    validation = json.loads(cli(plan, "config", "validate", "--json", capture=True))
-    if validation.get("valid") is not True:
-        raise ReleaseError("Candidate configuration failed validation.")
+    validate_candidate_config(plan)
     catalog = json.loads(cli(plan, "plugins", "list", "--json", capture=True))
     cli_metadata = {}
     for role, plugin_id in PLUGIN_IDS.items():
@@ -368,28 +374,34 @@ def validate_runtime(plan, receipt):
                 or record.get("origin") != cli_record["origin"]
                 or record.get("installed") is not True or record.get("enabled") is not True):
             raise ReleaseError(f"Gateway {role} metadata differs from the reviewed CLI installation.")
-    status = json.loads(cli(plan, "status", "--json", capture=True))
+    status = json.loads(cli(plan, "gateway", "status", "--json", capture=True))
     health = json.loads(cli(plan, "gateway", "call", "health", "--json", capture=True))
     if health.get("ok") is not True:
         raise ReleaseError("Gateway RPC health failed.")
-    version = ((status.get("gateway") or {}).get("self") or {}).get("version")
-    if version != receipt["version"]:
+    rpc = status.get("rpc") or {}
+    server = rpc.get("server") or {}
+    if rpc.get("ok") is not True or server.get("version") != receipt["version"]:
         raise ReleaseError("Running Gateway version absent or differs from receipt.")
+    if build.get("buildId") and server.get("buildId") != build["buildId"]:
+        raise ReleaseError("Running Gateway build ID differs from installed core.")
 
-def await_runtime(plan, receipt, *, clock=time.monotonic, wait=time.sleep):
+def await_readiness(plan, check, *, clock=time.monotonic, wait=time.sleep):
     # Slow hosts can need several minutes for admission and plugin workers.
     budget = max(120, min(1800, int(plan.get("readinessTimeoutSeconds", 600))))
     deadline = clock() + budget
     last = None
     while True:
         try:
-            validate_runtime(plan, receipt)
+            check()
             return
         except (ReleaseError, OSError, ValueError, KeyError) as error:
             last = error
         if clock() >= deadline:
             raise ReleaseError(f"Runtime readiness timed out after {budget}s: {last}")
         wait(min(5, max(0, deadline - clock())))
+
+def await_runtime(plan, receipt, *, clock=time.monotonic, wait=time.sleep):
+    await_readiness(plan, lambda: validate_runtime(plan, receipt), clock=clock, wait=wait)
 
 def update_journal(transaction, journal, stage, **extra):
     journal.update(stage=stage, **extra)
@@ -406,11 +418,15 @@ def rollback(transaction, journal):
     service("daemon-reload", [])
     if journal["previouslyActive"]:
         service("start", journal["previouslyActive"])
-        service("is-active", journal["previouslyActive"])
-        if cli(plan, "--version", capture=True) != journal["oldVersion"]:
-            raise ReleaseError("Restored CLI identity differs from checkpoint.")
-        if json.loads(cli(plan, "gateway", "call", "health", "--json", capture=True)).get("ok") is not True:
-            raise ReleaseError("Restored Gateway RPC health failed.")
+
+        def check_restored_runtime():
+            service("is-active", journal["previouslyActive"])
+            if cli(plan, "--version", capture=True) != journal["oldVersion"]:
+                raise ReleaseError("Restored CLI identity differs from checkpoint.")
+            if json.loads(cli(plan, "gateway", "call", "health", "--json", capture=True)).get("ok") is not True:
+                raise ReleaseError("Restored Gateway RPC health failed.")
+
+        await_readiness(plan, check_restored_runtime)
     update_journal(transaction, journal, "rolled-back")
 
 def deployment_npm(plan):
@@ -481,6 +497,16 @@ def deploy(args):
             archive = receipt_path.parent / receipt["artifacts"]["core"]["file"]
             run([npm, "install", "--global", "--prefix", plan["prefix"], "--no-audit", "--no-fund", "--ignore-scripts=false", str(archive)], env=install_environment)
             update_journal(transaction, journal, "core-installed")
+            try:
+                validate_candidate_config(plan)
+            except (ReleaseError, json.JSONDecodeError):
+                # Plugin commands also parse config. Migrate retired settings
+                # while the package-swap phase defers configured plugin repair.
+                cli(plan, "doctor", "--fix", "--non-interactive", "--no-workspace-suggestions",
+                    update_phase="package-swap")
+                assert_services_stopped(plan["services"])
+                validate_candidate_config(plan)
+                update_journal(transaction, journal, "config-migrated")
             for role in PLUGIN_IDS:
                 plugin = receipt_path.parent / receipt["artifacts"][role]["file"]
                 cli(plan, "plugins", "install", "npm-pack:" + str(plugin), "--force", "--no-enable", "--accept-capabilities", update_phase="package-swap")
@@ -494,7 +520,7 @@ def deploy(args):
             assert_services_stopped(plan["services"])
             cli(plan, "doctor", "--fix", "--non-interactive", update_phase="post-core")
             assert_services_stopped(plan["services"])
-            cli(plan, "config", "validate", "--json", capture=True)
+            validate_candidate_config(plan)
             service("daemon-reload", [])
             service("start", plan["services"])
             update_journal(transaction, journal, "validating")

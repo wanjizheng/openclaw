@@ -13,6 +13,8 @@ import {
   QA_SKILL_WORKSHOP_GIF_PROMPT_RE,
   QA_TOOL_SEARCH_PROMPT_RE,
   QA_TOOL_SEARCH_FAILURE_PROMPT_RE,
+  QA_TOOL_PROGRESS_PROMPT_RE,
+  QA_PLAN_COMPLETION_CHECK_PROMPT,
 } from "./mock-openai-contracts.js";
 import {
   extractExactReplyDirective,
@@ -24,12 +26,14 @@ import {
 } from "./mock-openai-directives.js";
 import {
   extractLastUserText,
+  extractLatestScenarioFamilyPrompt,
   extractMockSubagentContext,
   splitMockConversationContext,
   extractToolOutput,
   extractLatestToolOutput,
   buildSlackMpimHistoryReply,
-  extractAllUserTexts,
+  extractCurrentRuntimeContextTexts,
+  hasCurrentGeneratedMediaDelivery,
   extractUserTurnTexts,
   extractAllRequestTexts,
   extractCurrentImageRequest,
@@ -46,7 +50,10 @@ import {
 } from "./mock-openai-tooling.js";
 
 function readCompletedImageGenerationMediaPath(prompt: string): string | undefined {
-  const eventStart = prompt.lastIndexOf("[Internal task completion event]");
+  const eventStart = Math.max(
+    prompt.lastIndexOf("[Internal task completion event]"),
+    prompt.lastIndexOf("A background task completed."),
+  );
   if (eventStart < 0) {
     return undefined;
   }
@@ -132,12 +139,42 @@ export function buildImageInspectionReply(
   return undefined;
 }
 
+export function buildQaImageGenerationArgs(currentPrompt: string) {
+  // Neither a completion check nor the internal image wake is a new image request.
+  if (
+    currentPrompt === QA_PLAN_COMPLETION_CHECK_PROMPT ||
+    (currentPrompt.includes("sourceTool=image_generate") &&
+      currentPrompt.includes("Continue the OpenClaw runtime event."))
+  ) {
+    return undefined;
+  }
+  return {
+    prompt: "A QA lighthouse on a dark sea with a tiny protocol droid silhouette.",
+    filename: "qa-lighthouse.png",
+    size: "1024x1024",
+  };
+}
+
+export function buildImageGenerationCompletionReply(input: ResponsesInputItem[]) {
+  const { current } = splitMockConversationContext(extractLastUserText(input));
+  const completionContexts = [current, ...extractCurrentRuntimeContextTexts(input).toReversed()];
+  const completedImageMediaPath = completionContexts
+    .map(readCompletedImageGenerationMediaPath)
+    .find(Boolean);
+  if (!completedImageMediaPath) {
+    return undefined;
+  }
+  const reply = "Protocol note: generated the QA lighthouse image successfully.";
+  return hasCurrentGeneratedMediaDelivery(input)
+    ? reply
+    : `${reply}\nMEDIA:${completedImageMediaPath}`;
+}
+
 export function buildAssistantText(input: ResponsesInputItem[], body: Record<string, unknown>) {
   const prompt = extractLastUserText(input);
-  const latestRawUserText = extractAllUserTexts(input).at(-1) ?? "";
-  const completedImageMediaPath = readCompletedImageGenerationMediaPath(latestRawUserText);
-  if (completedImageMediaPath) {
-    return `Protocol note: generated the QA lighthouse image successfully.\nMEDIA:${completedImageMediaPath}`;
+  const imageCompletionReply = buildImageGenerationCompletionReply(input);
+  if (imageCompletionReply) {
+    return imageCompletionReply;
   }
   const toolOutput = extractToolOutput(input);
   const scenarioToolOutput =
@@ -430,6 +467,12 @@ export function buildAssistantText(input: ResponsesInputItem[], body: Record<str
   }
   if (finishExactlyDirective) {
     return finishExactlyDirective;
+  }
+  if (
+    prompt === QA_PLAN_COMPLETION_CHECK_PROMPT &&
+    QA_TOOL_PROGRESS_PROMPT_RE.test(extractLatestScenarioFamilyPrompt(userTexts.slice(0, -1)))
+  ) {
+    return "NO_REPLY";
   }
   if (prompt) {
     return `Protocol note: acknowledged. Continue with the QA scenario plan and report worked, failed, and blocked items.`;

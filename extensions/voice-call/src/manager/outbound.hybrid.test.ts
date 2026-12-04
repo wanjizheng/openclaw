@@ -1,7 +1,7 @@
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VoiceCallConfigSchema } from "../config.js";
+import { normalizeVoiceCallConfig } from "../config.js";
 import type { VoiceCallProvider } from "../providers/base.js";
 import type { CallRecord, PlayTtsInput } from "../types.js";
 import type { CallManagerContext } from "./context.js";
@@ -38,9 +38,9 @@ function fixture() {
     activeCalls: new Map(),
     providerCallIdMap: new Map(),
     processedEventIds: new Set(),
-    rejectedProviderCallIds: new Map(),
+    rejectedProviderCallIds: new Set(),
     provider,
-    config: VoiceCallConfigSchema.parse({
+    config: normalizeVoiceCallConfig({
       enabled: true,
       provider: "twilio",
       agentId: "sales",

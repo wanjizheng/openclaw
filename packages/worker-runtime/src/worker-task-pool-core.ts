@@ -2,24 +2,37 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { channel } from "node:diagnostics_channel";
 import { availableParallelism } from "node:os";
 import { toErrorObject } from "@openclaw/normalization-core/error-coercion";
-import { resolveTimerTimeoutMs } from "@openclaw/normalization-core/number-coercion";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { createRetainedOperation, type RetainedOperation } from "./retained-operation.js";
 import type { WorkerLifecycle } from "./worker-lifecycle.js";
+import { enqueueWorkerTask, WorkerTaskAdmission } from "./worker-task-admission.js";
 import {
   DEFAULT_WORKER_PENDING_BYTES,
   DEFAULT_WORKER_PENDING_TASKS,
   type WorkerComputeCapacity,
 } from "./worker-task-capacity.js";
-import { WorkerTaskError, workerTaskTimeoutError } from "./worker-task-error.js";
-import type { WorkerTaskHost } from "./worker-task-host.js";
+import { captureWorkerTaskContext } from "./worker-task-context.js";
+import {
+  WorkerTaskError,
+  workerTaskRetirementError,
+  workerTaskTimeoutError,
+  workerTaskUnavailableError,
+} from "./worker-task-error.js";
+import {
+  serviceNativeWorkerPass,
+  type WorkerTaskHost,
+  type WorkerRetirementReason,
+} from "./worker-task-host.js";
 import { createWorkerNativeSectionState } from "./worker-task-native-sections.js";
+import { createWorkerTaskPoolBootstrap } from "./worker-task-pool-bootstrap.js";
 import {
   createWorkerTaskCompletion,
   joinWorkerTaskPreparationCleanups,
   type WorkerTaskCompletion,
 } from "./worker-task-pool-completion.js";
+import { createWorkerTaskPoolMemory, finishWorkerTaskWaits } from "./worker-task-pool-memory.js";
 import {
+  armWorkerTaskTimeout,
   closeOwnedWorkerTask,
   createWorkerHostExchange,
   dispatchOwnedWorkerRequest,
@@ -31,7 +44,7 @@ import {
 } from "./worker-task-pool-owned.js";
 import { startCloseWorkerPoolResources } from "./worker-task-pool-resources.js";
 import { createWorkerTaskPoolRetirement } from "./worker-task-pool-retirement.js";
-import { createWorkerTaskPoolWorker, postWorkerTaskInput } from "./worker-task-pool-worker.js";
+import { createWorkerTaskPoolWorker, sendWorkerTaskInput } from "./worker-task-pool-worker.js";
 import type {
   OwnedWorkerTask,
   OwnedWorkerTaskOptions,
@@ -48,6 +61,7 @@ import type {
 
 // Reusable workers must not retain the first submitting caller's async scope.
 const runInWorkerPoolContext = AsyncLocalStorage.snapshot();
+const memoryPressure = channel("openclaw.memory.critical");
 
 type WorkerReply<Output> = { status: "ok"; value: Output } | { status: "failed"; error: string };
 /** Bounded execution workers; each worker accepts one task at a time. */
@@ -83,16 +97,20 @@ export class WorkerTaskPoolCore<Input, Output> {
     diagnostics: () => ({
       worker: this.options.workerUrl.pathname.split("/").at(-1),
       ...(this.publicDispatch?.getSnapshot() ?? this.getSnapshot()),
-      pendingBytes: this.pendingBytes,
+      pendingBytes: this.admission.pendingBytes,
     }),
   };
   private readonly retirement;
   private readonly queue: Task<Input, Output>[] = [];
+  private readonly bootstrap = createWorkerTaskPoolBootstrap(
+    this.slots,
+    this.queue,
+    (task, error) => this.finish(task, error),
+  );
   private readonly maxWorkers: number;
-  private readonly maxPendingTasks: number;
-  private readonly maxPendingBytes: number;
-  private pendingTasks = 0;
-  private pendingBytes = 0;
+  private readonly observeTask;
+  private readonly admission: WorkerTaskAdmission;
+  private readonly memory;
   private workers = 0;
   private workersCreated = 0;
   private activeTasks = 0;
@@ -100,9 +118,9 @@ export class WorkerTaskPoolCore<Input, Output> {
   private readonly resumeCompute = () => this.dispatch();
   private closedError?: Error;
   private nextTaskId = 0;
-  private readonly retireIdleOnPressure = () => this.retirement.retireIdle(this.resourceClosures);
-  private readonly expireTasks = () =>
-    expireWorkerTasks(this.queue, this.slots, (task) => this.timeout(task));
+  private readonly retireIdleOnPressure = (critical: unknown) =>
+    this.retirement.retireIdle(this.resourceClosures, critical === true);
+  private readonly expireTasks = () => expireWorkerTasks(this.queue, this.slots, this.timeout);
 
   constructor(
     private readonly options: WorkerTaskPoolOptions<Output>,
@@ -110,26 +128,33 @@ export class WorkerTaskPoolCore<Input, Output> {
     private readonly publicDispatch?: WorkerTaskPoolDispatch,
     private readonly ownerOptions: WorkerTaskPoolOwnerOptions = {},
   ) {
-    this.maxWorkers = options.maxWorkers ?? availableParallelism();
-    this.maxPendingTasks = options.maxPendingTasks ?? DEFAULT_WORKER_PENDING_TASKS;
-    this.maxPendingBytes = options.maxPendingBytes ?? DEFAULT_WORKER_PENDING_BYTES;
-    for (const [name, value] of Object.entries({
-      maxWorkers: this.maxWorkers,
-      maxPendingTasks: this.maxPendingTasks,
-      maxPendingBytes: this.maxPendingBytes,
-    })) {
-      if (!Number.isSafeInteger(value) || value < 1) {
-        throw new RangeError(`${name} must be a positive safe integer`);
-      }
+    this.observeTask = host.createTaskObserver?.(options.workerUrl);
+    this.maxWorkers = host.maxWorkers ?? options.maxWorkers ?? availableParallelism();
+    if (!Number.isSafeInteger(this.maxWorkers) || this.maxWorkers < 1) {
+      throw new RangeError("maxWorkers must be a positive safe integer");
     }
+    this.memory = createWorkerTaskPoolMemory(this.maxWorkers, () =>
+      host.createMemoryBudget?.(this, options.workerUrl, this.maxWorkers),
+    );
     this.computeCapacity = options.sharedCompute ? host.computeCapacity : undefined;
+    this.admission = new WorkerTaskAdmission(
+      options.maxPendingTasks ?? DEFAULT_WORKER_PENDING_TASKS,
+      options.maxPendingBytes ?? DEFAULT_WORKER_PENDING_BYTES,
+      this.computeCapacity,
+    );
     this.retirement = createWorkerTaskPoolRetirement({
       slots: this.slots,
       options,
+      retainOneIdleWorker: ownerOptions.retainOneIdleWorker,
       runInContext: runInWorkerPoolContext,
       dispatch: () => this.dispatch(),
+      onRotationComplete: () => {
+        this.bootstrap.reset();
+        options.onRotationComplete?.();
+      },
       serviceDeadlines: this.expireTasks,
       markWorkerRetirement: (worker, reason) => host.workerRetiring(worker, reason),
+      serviceHost: host,
     });
     host.pools.register(this);
   }
@@ -173,14 +198,10 @@ export class WorkerTaskPoolCore<Input, Output> {
 
   private service(): void {
     // Servicing can dispatch successors; visit only the owners present at entry.
-    const slots = [...this.slots];
-    for (const slot of slots) {
-      slot.native?.service();
-    }
+    serviceNativeWorkerPass(this.host, this.slots);
     this.expireTasks();
     this.retirement.service();
-    const tasks = [...this.ownedTasks];
-    for (const task of tasks) {
+    for (const task of Array.from(this.ownedTasks)) {
       task.owner?.closing?.service();
     }
     this.dispatch();
@@ -189,7 +210,7 @@ export class WorkerTaskPoolCore<Input, Output> {
   private enqueue(
     input: WorkerTaskInput<Input>,
     options: OwnedWorkerTaskOptions<Input>,
-    owned = false,
+    owned: boolean,
     inputBytes = options.inputBytes ?? 0,
   ): Task<Input, Output> {
     // A Promise executor would let the task's timer/abort closures retain input too.
@@ -202,8 +223,8 @@ export class WorkerTaskPoolCore<Input, Output> {
       reject: completion.reject,
       read: () => completion.operation.read(),
       id: ++this.nextTaskId,
-      runInContext: AsyncLocalStorage.snapshot(),
-      controller: new AbortController(),
+      runInContext: captureWorkerTaskContext(),
+      controller: undefined,
       inputConsumed: false,
       executionNotified: false,
       exchangeSequence: 0,
@@ -221,29 +242,25 @@ export class WorkerTaskPoolCore<Input, Output> {
     if (owned) {
       this.ownedTasks.add(task);
     }
-    if (this.closedError || !Number.isSafeInteger(inputBytes) || inputBytes < 0) {
+    const unavailable = this.closedError ?? this.bootstrap.admissionError;
+    if (unavailable || !Number.isSafeInteger(inputBytes) || inputBytes < 0) {
       this.finish(
         task,
-        this.closedError ?? new RangeError("inputBytes must be a nonnegative safe integer"),
+        unavailable ?? new RangeError("inputBytes must be a nonnegative safe integer"),
       );
       return task;
     }
-    if (
-      this.pendingTasks >= this.maxPendingTasks ||
-      this.pendingBytes + inputBytes > this.maxPendingBytes ||
-      (this.computeCapacity && !this.computeCapacity.admit(inputBytes))
-    ) {
-      this.finish(task, new WorkerTaskError("worker task capacity reached", "overloaded"));
+    const refusal = this.admission.admitTask(task, () =>
+      this.host.describeTask?.(this.options.workerUrl, undefined, options.diagnosticOperation),
+    );
+    if (refusal) {
+      this.finish(task, refusal);
       return task;
     }
-    task.admitted = true;
-    this.pendingTasks++;
-    this.pendingBytes += inputBytes;
-    if (options.timeoutMs !== undefined) {
-      this.armTimeout(task, options.timeoutMs);
-    }
+    task.observation = this.observeTask?.(task.options.diagnosticOperation);
+    armWorkerTaskTimeout(task, options.timeoutMs, this.timeout, "enqueue");
     options.signal?.addEventListener("abort", task.abort, { once: true });
-    this.queue.push(task);
+    enqueueWorkerTask(this.queue, task);
     if (options.signal?.aborted) {
       task.abort();
     } else {
@@ -262,7 +279,7 @@ export class WorkerTaskPoolCore<Input, Output> {
       workers: this.workers,
       workersCreated: this.workersCreated,
       activeTasks: this.activeTasks,
-      pendingTasks: this.pendingTasks,
+      pendingTasks: this.admission.pendingTasks,
     };
   }
 
@@ -272,9 +289,11 @@ export class WorkerTaskPoolCore<Input, Output> {
     return startCloseWorkerPoolResources(
       this.slots,
       this.resourceClosures,
-      (slot) => this.ownedSettlement.retire(slot),
+      { retire: (slot) => this.ownedSettlement.retire(slot), fail: this.fail.bind(this) },
+      runInWorkerPoolContext,
       key,
       this.ownerOptions,
+      this.host.observeResourceReply,
     );
   }
 
@@ -290,16 +309,18 @@ export class WorkerTaskPoolCore<Input, Output> {
 
   close(
     error: Error = new WorkerTaskError("worker task pool closed", "unavailable"),
+    reason: WorkerRetirementReason = "closed",
   ): Promise<void> {
     this.closedError ??= error;
-    channel("openclaw.memory.critical").unsubscribe(this.retireIdleOnPressure);
+    this.admission.close();
+    memoryPressure.unsubscribe(this.retireIdleOnPressure);
     this.computeCapacity?.remove(this.resumeCompute);
     for (const task of this.queue.splice(0)) {
       this.finish(task, this.closedError);
     }
     for (const slot of this.slots) {
       if (slot.worker) {
-        this.host.workerRetiring(slot.worker, "closed");
+        this.host.workerRetiring(slot.worker, reason);
       }
       if (slot.task && !slot.task.owner) {
         this.finish(slot.task, this.closedError, undefined, true);
@@ -312,7 +333,7 @@ export class WorkerTaskPoolCore<Input, Output> {
     const owned = tasks.map((task) => joinOwnedWorkerTask(task, this.ownedSettlement, true));
     // A failed owned stop must be observed before that task permits its next retry.
     const unowned = [...this.slots].filter((slot) => !ownedSlots.has(slot));
-    const closures = [...owned, ...unowned.map((slot) => this.retirement.retire(slot))];
+    const closures = [...owned, ...unowned.map((slot) => this.retirement.retire(slot, reason))];
     return this.host.pools.close(this, closures, () =>
       joinWorkerTaskPreparationCleanups(this.completion, this.retirement.joinArtifacts()),
     );
@@ -320,17 +341,31 @@ export class WorkerTaskPoolCore<Input, Output> {
 
   private dispatch(): void {
     if (!this.slots.size) {
-      channel("openclaw.memory.critical").unsubscribe(this.retireIdleOnPressure);
+      memoryPressure.unsubscribe(this.retireIdleOnPressure);
     }
     if (!this.queue.length || this.closedError || !this.retirement.dispatchAllowed) {
       this.computeCapacity?.remove(this.resumeCompute);
     }
+    this.memory.sync(this.slots.size, this.closedError !== undefined);
     while (!this.closedError && this.retirement.dispatchAllowed && this.queue.length) {
-      let slot = [...this.slots].find(
-        (entry) => !entry.task && !entry.retiring && !entry.retirementFailed,
+      const nextTask = this.queue[0]!;
+      // One worker beyond the bulk limit stays reserved for point reads.
+      const workerLimit = this.memory.workerLimit(nextTask, this.activeTasks);
+      let slot = this.activeTasks < workerLimit ? this.retirement.preferredIdle : undefined;
+      slot ??= [...this.slots].find(
+        (entry) =>
+          this.activeTasks < workerLimit &&
+          !entry.task &&
+          !entry.retiring &&
+          !entry.retirementFailed &&
+          (!this.bootstrap.error() || entry.worker),
       );
       if (!slot) {
-        if (this.slots.size >= this.maxWorkers) {
+        const constructionBlocked = this.bootstrap.error();
+        if (constructionBlocked) {
+          this.bootstrap.rejectQueued();
+        }
+        if (constructionBlocked || this.slots.size >= workerLimit) {
           // A host-waiting task can checkpoint rather than monopolize a worker.
           // Signal one owner per queued contender, in slot admission order.
           let contenders = this.queue.length;
@@ -347,8 +382,7 @@ export class WorkerTaskPoolCore<Input, Output> {
           return;
         }
       }
-      const nextTask = this.queue[0]!;
-      if (this.computeCapacity) {
+      if (this.computeCapacity && !nextTask.options.pointRead) {
         const permit = this.computeCapacity.acquire(this.resumeCompute, () => {
           if (
             nextTask.exchange &&
@@ -371,10 +405,13 @@ export class WorkerTaskPoolCore<Input, Output> {
       }
       this.retirement.clearIdle(slot);
       const task = this.queue.shift()!;
+      this.memory.dispatched(task, this.slots.size);
       slot.task = task;
       this.activeTasks++;
       task.slot = slot;
       task.startedAt = performance.now();
+      armWorkerTaskTimeout(task, task.options.timeoutMs, this.timeout, "dispatch");
+      task.observation?.started();
       task.runInContext(() => {
         try {
           slot.worker?.ref();
@@ -384,7 +421,24 @@ export class WorkerTaskPoolCore<Input, Output> {
         }
         prepareWorkerTaskInput(
           task,
-          (input) => this.sendInput(slot, task, input),
+          (input) => {
+            task.diagnosticLabel = this.host.describeTask?.(this.options.workerUrl, input);
+            sendWorkerTaskInput({
+              slot,
+              task,
+              input,
+              host: this.host,
+              bootstrapError: this.bootstrap.error,
+              createWorker: () => this.createWorker(slot),
+              fail: (error, nativeFailure) =>
+                this.fail(
+                  slot,
+                  workerTaskUnavailableError(slot, String(error), error),
+                  nativeFailure,
+                ),
+              refuse: (error) => this.finish(task, error, undefined, true),
+            });
+          },
           (error) => this.finish(task, toErrorObject(error, "worker task preparation failed")),
           !slot.worker && this.options.prepareWorker
             ? () => runInWorkerPoolContext(() => this.host.prepareResources())
@@ -397,62 +451,30 @@ export class WorkerTaskPoolCore<Input, Output> {
   // Worker listeners outlive tasks; their creation scope must not retain an async task frame.
   private createWorker(slot: Slot<Input, Output>): WorkerLifecycle {
     if ((this.options.idleTimeoutMs ?? 60_000) > 0) {
-      const pressure = channel("openclaw.memory.critical");
-      pressure.unsubscribe(this.retireIdleOnPressure);
-      pressure.subscribe(this.retireIdleOnPressure);
+      memoryPressure.unsubscribe(this.retireIdleOnPressure);
+      memoryPressure.subscribe(this.retireIdleOnPressure);
     }
     return createWorkerTaskPoolWorker({
       slot,
       options: this.options,
       host: this.host,
       runInContext: runInWorkerPoolContext,
-      unavailableError: (message) => new WorkerTaskError(message, "unavailable"),
+      preferShared: this.retirement.preferShared,
       onStarted: (worker) => {
         this.workers++;
         this.workersCreated++;
-        this.host.workerStarted(worker, this);
+        this.host.workerStarted(worker, this, this.maxWorkers, this.options, this.ownerOptions);
       },
       onMessage: (message) => this.receive(slot, message),
-      onFailure: (error) => this.fail(slot, error),
+      onFailure: (error, nativeFailure) => this.fail(slot, error, nativeFailure),
       onExit: (code, counted) => {
         if (counted) {
           this.workers--;
         }
-        this.fail(slot, new WorkerTaskError(`worker exited with code ${code}`, "unavailable"));
+        const error = workerTaskUnavailableError(slot, `worker exited with code ${code}`);
+        this.fail(slot, error, true);
       },
     });
-  }
-
-  private sendInput(slot: Slot<Input, Output>, task: Task<Input, Output>, input: Input): void {
-    // A cancelled preparation may finish later, but it must never create or feed a worker.
-    if (task.done) {
-      return;
-    }
-    task.preparedAt = performance.now();
-    try {
-      let worker = slot.worker;
-      if (!worker) {
-        slot.creating = true;
-        try {
-          worker = this.createWorker(slot);
-        } finally {
-          slot.creating = false;
-        }
-      }
-      const transferList = task.options.transferList?.(input);
-      if (!task.done) {
-        postWorkerTaskInput(
-          worker,
-          slot,
-          task,
-          input,
-          transferList,
-          this.host.captureTaskContext(),
-        );
-      }
-    } catch (error) {
-      this.fail(slot, new WorkerTaskError(String(error), "unavailable"));
-    }
   }
 
   private receive(slot: Slot<Input, Output>, message: unknown): void {
@@ -502,14 +524,6 @@ export class WorkerTaskPoolCore<Input, Output> {
     }
     // A result cannot release inputs whose consumption receipt never arrived.
     this.finish(task, undefined, reply.value, retainInput);
-  }
-
-  private armTimeout(task: Task<Input, Output>, timeoutMs: number): void {
-    clearTimeout(task.timer);
-    const deadline = performance.now() + resolveTimerTimeoutMs(timeoutMs, 60_000);
-    task.deadline = Math.min(task.deadline ?? deadline, deadline);
-    const timeout = Math.max(0, task.deadline - performance.now());
-    task.timer = setTimeout(() => this.timeout(task), timeout);
   }
 
   private receiveExchange(
@@ -578,10 +592,10 @@ export class WorkerTaskPoolCore<Input, Output> {
         }
         return;
       }
-      this.finishHostWait(task);
+      finishWorkerTaskWaits(task);
       exchange.onConsumed = response.onConsumed;
       exchange.sent = true;
-      this.armTimeout(task, response.timeoutMs);
+      armWorkerTaskTimeout(task, response.timeoutMs, this.timeout);
       try {
         slot.worker!.postMessage(
           {
@@ -603,17 +617,15 @@ export class WorkerTaskPoolCore<Input, Output> {
     dispatchOwnedWorkerRequest(task, slot, message.value, exchange, {
       accept,
       reject,
-      closedError: () =>
-        new WorkerTaskError("worker task closed before host dispatch", "unavailable"),
     });
   }
 
-  private timeout(task: Task<Input, Output>): void {
+  private readonly timeout = (task: Task<Input, Output>): void => {
     if (task.done) {
       return;
     }
     this.cancel(task, workerTaskTimeoutError(task.exchange, this.options.workerUrl));
-  }
+  };
 
   private cancel(task: Task<Input, Output>, error: Error): void {
     if (task.done) {
@@ -635,9 +647,12 @@ export class WorkerTaskPoolCore<Input, Output> {
     }
   }
 
-  private fail(slot: Slot<Input, Output>, error: Error): void {
+  private fail(slot: Slot<Input, Output>, error: Error, nativeFailure?: true | "resource"): void {
     if (slot.retiring) {
       return;
+    }
+    if (nativeFailure && slot.ready === false) {
+      this.bootstrap.fail(error);
     }
     if (slot.worker) {
       this.host.workerRetiring(slot.worker, "failure");
@@ -649,44 +664,45 @@ export class WorkerTaskPoolCore<Input, Output> {
           void closeOwnedWorkerTask(slot.task, this.ownedSettlement, true).catch(() => undefined);
         }
       } else {
-        this.finish(slot.task, error, undefined, true);
+        this.finish(slot.task, error, undefined, nativeFailure ?? true);
       }
     } else if (this.options.restartOnError === false) {
+      if (nativeFailure === "resource" && slot.task) {
+        // Stop admission before a synchronous retirement can dispatch the queue.
+        this.closedError ??= error;
+        this.finish(slot.task, error, undefined, "resource");
+      }
       void (this.publicDispatch?.close(error) ?? this.close(error)).catch(() => undefined);
     } else if (slot.task) {
-      this.finish(slot.task, error, undefined, true);
+      this.finish(slot.task, error, undefined, nativeFailure ?? true);
     } else {
       void this.retirement.retire(slot).catch(() => undefined);
     }
   }
 
-  private finishHostWait(task: Task<Input, Output>): void {
-    const startedAt = task.hostWaitStartedAt;
-    if (startedAt !== undefined) {
-      task.hostWaitStartedAt = undefined;
-      task.hostWaitMs += performance.now() - startedAt;
-    }
-  }
-
-  private finish(task: Task<Input, Output>, error?: Error, value?: Output, retire = false): void {
+  private finish(
+    task: Task<Input, Output>,
+    error?: Error,
+    value?: Output,
+    retire: boolean | "resource" = false,
+  ): void {
     if (task.done) {
       return;
     }
-    this.finishHostWait(task);
-    task.done = true;
-    task.runInContext(() => task.controller.abort(error));
-    clearTimeout(task.timer);
-    task.deadline = undefined;
-    task.options.signal?.removeEventListener("abort", task.abort);
-    const complete = createWorkerTaskCompletion(task, this.completion, error, value);
+    const { slot, complete, resolveFailure } = createWorkerTaskCompletion(
+      task,
+      this.completion,
+      error,
+      value,
+      { budget: this.memory.budget, retire },
+    );
     if (task.owner) {
-      task.owner.complete = complete;
-      task.owner.retire ||= retire || Boolean(error && task.slot && task.preparedAt !== undefined);
-      if (error) {
-        task.reject(error);
-      } else {
+      if (!error) {
         // SAFETY: A validated successful reply supplies Output; custody remains held separately.
         task.resolve(value as Output);
+      } else if (!resolveFailure || task.preparation) {
+        // Owned cleanup must join preparation before retirement, but the caller need not wait.
+        task.reject(resolveFailure?.() ?? error);
       }
       if (error || retire) {
         // Keep the first failed stop until an explicit close observes it and permits retry.
@@ -694,24 +710,17 @@ export class WorkerTaskPoolCore<Input, Output> {
       }
       return;
     }
-    const slot = task.slot;
     if (slot) {
       slot.task = undefined;
       this.activeTasks--;
       if (retire) {
         // Keep input and capacity custody until execution stops, even if rejection is early.
         (slot.completions ??= []).push(complete);
-        void this.retirement.retire(slot, "failure").catch((failure: unknown) => {
-          task.reject(
-            error
-              ? new AggregateError(
-                  [error, failure],
-                  `Worker retirement failed: ${toErrorObject(failure, "worker retirement failed").message}; task failed: ${error.message}`,
-                  { cause: failure },
-                )
-              : failure,
+        void this.retirement
+          .retire(slot, "failure")
+          .catch((failure: unknown) =>
+            task.reject(workerTaskRetirementError(resolveFailure?.() ?? error, failure)),
           );
-        });
         return;
       }
     }
@@ -725,9 +734,7 @@ export class WorkerTaskPoolCore<Input, Output> {
   private releaseAdmission(task: Task<Input, Output>): void {
     if (task.admitted) {
       task.admitted = false;
-      this.pendingTasks--;
-      this.pendingBytes -= task.inputBytes;
-      this.computeCapacity?.finish(task.inputBytes);
+      this.admission.finish(task.inputBytes);
     }
   }
 

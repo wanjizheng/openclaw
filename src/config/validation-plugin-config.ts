@@ -1,6 +1,6 @@
 import { sanitizeForLog } from "../../packages/terminal-core/src/ansi.js";
+import { normalizePluginsConfigWithResolverCore } from "../plugins/config-normalization-shared.js";
 import {
-  normalizePluginsConfig,
   normalizePluginId,
   isExplicitPluginDisableMarker,
   isRetiredPluginId,
@@ -22,6 +22,8 @@ import {
   getOfficialExternalPluginCatalogEntry,
   resolveOfficialExternalPluginInstallSources,
 } from "../plugins/official-external-plugin-catalog.js";
+import { createPluginManifestIdNormalizer } from "../plugins/plugin-manifest-id-normalizer.js";
+import { normalizePluginPolicyId } from "../plugins/plugin-policy-id.js";
 import { hasKind } from "../plugins/slots.js";
 import { isRecord } from "../utils.js";
 import { GENERATED_BUNDLED_CHANNEL_CONFIG_METADATA } from "./bundled-channel-config-metadata.generated.js";
@@ -60,9 +62,6 @@ export function resolveDeferredChannelConfigWarning(params: {
 }
 
 function formatRemovedPluginConfigWarning(pluginId: string): string {
-  if (pluginId === "skill-workshop") {
-    return "plugin removed: skill-workshop (stale plugin config ignored; Skill Workshop is built into OpenClaw skills now. Use skills.workshop settings and openclaw skills workshop commands, then remove this plugins config entry)";
-  }
   return `plugin removed: ${pluginId} (stale config entry ignored; remove it from plugins config)`;
 }
 
@@ -74,10 +73,12 @@ function formatMissingOfficialExternalPluginWarning(
   if (!catalogEntry) {
     return null;
   }
-  const installSpec = resolveOfficialExternalPluginInstallSources(catalogEntry)[0]?.spec;
-  if (!installSpec) {
+  const installSource = resolveOfficialExternalPluginInstallSources(catalogEntry)[0];
+  if (!installSource) {
     return null;
   }
+  const installSpec =
+    installSource.source === "npm" ? `npm:${installSource.spec}` : installSource.spec;
   if (pluginId === "memory-lancedb" && opts?.selectedMissingMemorySlot) {
     return `plugin not installed: ${pluginId} — gateway will run without persistent memory until installed; install the official external plugin with: openclaw plugins install ${installSpec}`;
   }
@@ -89,10 +90,8 @@ export function validateExplicitPluginConfig(params: {
   config: OpenClawConfig;
   env?: NodeJS.ProcessEnv;
   applyDefaults: boolean;
-  schemaValidations?: PreparedPluginSchemaValidations;
   registry: PluginManifestRegistry;
-  knownIds: Set<string>;
-  normalizedPlugins: ReturnType<typeof normalizePluginsConfig>;
+  schemaValidations: PreparedPluginSchemaValidations;
   deferredPluginIds?: ReadonlySet<string>;
   ensureCompatPluginIds: () => ReadonlySet<string>;
   ensureOverriddenPluginIds: () => Set<string>;
@@ -106,8 +105,6 @@ export function validateExplicitPluginConfig(params: {
     env,
     applyDefaults,
     registry,
-    knownIds,
-    normalizedPlugins,
     ensureCompatPluginIds,
     ensureOverriddenPluginIds,
     issues,
@@ -117,6 +114,15 @@ export function validateExplicitPluginConfig(params: {
   if (findUninspectedPluginDiagnostic(registry.diagnostics)) {
     return;
   }
+  const knownIds = new Set(registry.plugins.map((record) => record.id));
+  const resolvePluginId = createPluginManifestIdNormalizer(registry);
+  const resolveConfigPluginId = (id: string) => resolvePluginId(normalizePluginId(id));
+  const resolvePolicyId = (id: string) => normalizePluginPolicyId(resolveConfigPluginId(id));
+  const normalizedPlugins = normalizePluginsConfigWithResolverCore(
+    config.plugins,
+    resolveConfigPluginId,
+  );
+  const hasKnownPlugin = (id: string) => knownIds.has(resolveConfigPluginId(id));
   const findBlockedPluginDiagnostic = createBlockedPluginDiagnosticLookup({
     diagnostics: registry.diagnostics,
     config,
@@ -195,23 +201,29 @@ export function validateExplicitPluginConfig(params: {
 
   const pluginsConfig = config.plugins;
   const entries = pluginsConfig?.entries;
+  const authoredEntryIds = new Map(
+    Object.keys(entries ?? {}).map((id) => [resolvePolicyId(id), id]),
+  );
+  for (const [id, entry] of Object.entries(entries ?? {})) {
+    if (Object.hasOwn(entry, "config")) {
+      authoredEntryIds.set(resolvePolicyId(id), id);
+    }
+  }
   // Normalized entries gain optional keys, so inspect the original disable marker shape.
   const hasIntentionalDisableMarker = (pluginId: string) =>
     isExplicitPluginDisableMarker(entries?.[pluginId]) && !isRetiredPluginId(pluginId);
-  if (entries && isRecord(entries)) {
-    for (const pluginId of Object.keys(entries)) {
-      if (
-        !knownIds.has(pluginId) &&
-        !hasIntentionalDisableMarker(pluginId) &&
-        !isNativeSessionCatalogOptOutOnly(pluginId, entries[pluginId])
-      ) {
-        // Keep gateway startup resilient when plugins are removed/renamed across upgrades.
-        pushMissingPluginIssue(`plugins.entries.${pluginId}`, pluginId, { warnOnly: true });
-      }
+  for (const [pluginId, entry] of Object.entries(entries ?? {})) {
+    if (
+      !hasKnownPlugin(pluginId) &&
+      !hasIntentionalDisableMarker(pluginId) &&
+      !isNativeSessionCatalogOptOutOnly(pluginId, entry)
+    ) {
+      // Keep gateway startup resilient when plugins are removed/renamed across upgrades.
+      pushMissingPluginIssue(`plugins.entries.${pluginId}`, pluginId, { warnOnly: true });
     }
   }
   for (const pluginId of pluginsConfig?.allow ?? []) {
-    if (typeof pluginId !== "string" || !pluginId.trim() || knownIds.has(pluginId)) {
+    if (!pluginId.trim() || hasKnownPlugin(pluginId)) {
       continue;
     }
     const commandAlias = resolveManifestCommandAliasOwnerInRegistry({
@@ -230,7 +242,7 @@ export function validateExplicitPluginConfig(params: {
     }
   }
   for (const pluginId of pluginsConfig?.deny ?? []) {
-    if (typeof pluginId === "string" && pluginId.trim() && !knownIds.has(pluginId)) {
+    if (pluginId.trim() && !hasKnownPlugin(pluginId)) {
       pushMissingPluginIssue("plugins.deny", pluginId, {
         warnOnly: true,
         officialInstallHint: false,
@@ -246,7 +258,7 @@ export function validateExplicitPluginConfig(params: {
     hasExplicitMemorySlot &&
     typeof memorySlot === "string" &&
     memorySlot.trim() &&
-    !knownIds.has(memorySlot)
+    !hasKnownPlugin(memorySlot)
   ) {
     const missingMessage = formatMissingOfficialExternalPluginWarning(memorySlot, {
       selectedMissingMemorySlot: true,
@@ -270,7 +282,9 @@ export function validateExplicitPluginConfig(params: {
     if (noteDeferredPlugin(pluginId, `plugins.entries.${pluginId}`)) {
       continue;
     }
-    const entry = normalizedPlugins.entries[pluginId];
+    const policyId = resolvePolicyId(pluginId);
+    const entryId = authoredEntryIds.get(policyId) ?? policyId;
+    const entry = normalizedPlugins.entries[policyId];
     const entryHasConfig = Boolean(entry?.config);
     const activationState = resolveEffectivePluginActivationState({
       id: pluginId,
@@ -289,13 +303,30 @@ export function validateExplicitPluginConfig(params: {
         slot: memorySlot,
         selectedId: selectedMemoryPluginId,
       });
-      if (!memoryDecision.enabled) {
+      // A passive backend still loads, so its config validates like any enabled plugin.
+      if (
+        !memoryDecision.enabled &&
+        !(entry?.memoryBackend === true && typeof memorySlot === "string")
+      ) {
         enabled = false;
         reason = memoryDecision.reason;
       }
       if (memoryDecision.selected && hasKind(record.kind, "memory")) {
         selectedMemoryPluginId = pluginId;
       }
+    }
+    if (
+      entry?.memoryBackend === true &&
+      (!hasKind(record.kind, "memory") || typeof memorySlot !== "string" || memorySlot === pluginId)
+    ) {
+      warnings.push({
+        path: `plugins.entries.${entryId}.memoryBackend`,
+        message: !hasKind(record.kind, "memory")
+          ? `memoryBackend has no effect: ${pluginId} is not a memory plugin`
+          : memorySlot === pluginId
+            ? `memoryBackend has no effect: ${pluginId} owns plugins.slots.memory`
+            : 'memoryBackend has no effect while plugins.slots.memory is "none"',
+      });
     }
     if (enabled || entryHasConfig) {
       if (record.configSchema) {
@@ -312,7 +343,7 @@ export function validateExplicitPluginConfig(params: {
         );
         if (!result.ok) {
           for (const error of result.errors) {
-            const base = `plugins.entries.${pluginId}.config`;
+            const base = `plugins.entries.${entryId}.config`;
             issues.push({
               path: !error.path || error.path === "<root>" ? base : `${base}.${error.path}`,
               message: `invalid config: ${error.message}`,
@@ -341,21 +372,21 @@ export function validateExplicitPluginConfig(params: {
             delete sessionCatalog.enabled;
             nextValue = { ...nextValue, sessionCatalog };
           }
-          params.replacePluginEntryConfig(pluginId, nextValue);
+          params.replacePluginEntryConfig(entryId, nextValue);
         }
       } else if (record.format !== "bundle") {
         issues.push({
-          path: `plugins.entries.${pluginId}`,
+          path: `plugins.entries.${entryId}`,
           message: `plugin schema missing for ${pluginId}`,
         });
       }
     }
     const suppressDisabledConfigWarning =
-      isNativeSessionCatalogOptOutOnly(pluginId, entries?.[pluginId]) ||
+      isNativeSessionCatalogOptOutOnly(pluginId, entries?.[entryId]) ||
       (ensureCompatPluginIds().has(pluginId) && !ensureOverriddenPluginIds().has(pluginId));
     if (!enabled && entryHasConfig && !suppressDisabledConfigWarning) {
       warnings.push({
-        path: `plugins.entries.${pluginId}`,
+        path: `plugins.entries.${entryId}`,
         message: `plugin disabled (${reason ?? "disabled"}) but config is present`,
       });
     }

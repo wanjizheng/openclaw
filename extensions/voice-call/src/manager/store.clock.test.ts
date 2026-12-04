@@ -10,6 +10,34 @@ import { findCallInStore, getCallHistoryFromStore, persistCallRecord } from "./s
 /** In-memory SDK contract fixture isolates writer ordering from native lease clocks. */
 function createState(): VoiceCallStateRuntime["state"] {
   const namespaces = new Map<string, Map<string, { value: unknown; createdAt: number }>>();
+  const openStore = <T>(
+    options: OpenAsyncKeyedStoreOptions,
+  ): Pick<
+    PluginStateKeyedStore<T, 2>,
+    "register" | "lookupMany" | "delete" | "entries" | "count"
+  > => {
+    let rows = namespaces.get(options.namespace);
+    if (!rows) {
+      rows = new Map();
+      namespaces.set(options.namespace, rows);
+    }
+    const entries = rows;
+    return {
+      register: async (key, value) => {
+        entries.set(key, { value, createdAt: Date.now() });
+      },
+      lookupMany: async (keys) =>
+        keys.map((key) => ({ ok: true, value: entries.get(key)?.value as T | undefined })),
+      delete: async (key) => entries.delete(key),
+      entries: async () =>
+        [...entries].map(([key, row]) => ({
+          key,
+          value: row.value as T,
+          createdAt: row.createdAt,
+        })),
+      count: async () => entries.size,
+    };
+  };
   return {
     resolveStateDir: () => "/synthetic/state",
     openChannelIngressQueue: () => {
@@ -18,43 +46,7 @@ function createState(): VoiceCallStateRuntime["state"] {
     openChannelIngressDrain: () => {
       throw new Error("not used");
     },
-    openKeyedStore: <T>(options: OpenAsyncKeyedStoreOptions): PluginStateKeyedStore<T> => {
-      let rows = namespaces.get(options.namespace);
-      if (!rows) {
-        rows = new Map();
-        namespaces.set(options.namespace, rows);
-      }
-      const entries = rows;
-      return {
-        register: async (key, value) => {
-          entries.set(key, { value, createdAt: Date.now() });
-        },
-        registerIfAbsent: async (key, value) => {
-          if (entries.has(key)) {
-            return false;
-          }
-          entries.set(key, { value, createdAt: Date.now() });
-          return true;
-        },
-        lookup: async (key) => entries.get(key)?.value as T | undefined,
-        consume: async (key) => {
-          const value = entries.get(key)?.value as T | undefined;
-          entries.delete(key);
-          return value;
-        },
-        delete: async (key) => entries.delete(key),
-        entries: async () =>
-          [...entries].map(([key, row]) => ({
-            key,
-            value: row.value as T,
-            createdAt: row.createdAt,
-          })),
-        count: async () => entries.size,
-        clear: async () => {
-          entries.clear();
-        },
-      };
-    },
+    openKeyedStoreV2: openStore as VoiceCallStateRuntime["state"]["openKeyedStoreV2"],
   };
 }
 

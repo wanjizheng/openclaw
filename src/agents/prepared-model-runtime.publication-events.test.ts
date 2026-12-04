@@ -6,6 +6,29 @@ import {
 } from "./prepared-model-runtime.publication-events.js";
 
 describe("catalog attempt status publication", () => {
+  it("publishes diagnostic recovery while another acquisition remains failed", () => {
+    const reporter = createCatalogAttemptReporter(
+      {},
+      { key: "synthetic", pluginFingerprint: "synthetic", credentials: {} },
+      () => true,
+    );
+    const catalog = reporter.withRefreshStatus({ entries: [], routeVariants: [] });
+    reporter.failed(new Error("provider failed"), ["fixture"]);
+    reporter.failed(new Error("native failed"), ["fixture"], "native");
+    const listener = vi.fn();
+    const unregister = registerPreparedModelRuntimePublicationListener(listener);
+    try {
+      reporter.published(["fixture"], "provider");
+      expect(catalog.refreshFailed).toBe(true);
+      expect(catalog.refreshFailures).toEqual([{ acquisition: "native", provider: "fixture" }]);
+      expect(listener).toHaveBeenCalledWith(
+        expect.objectContaining({ phase: "catalog-published", refreshStatusChanged: true }),
+      );
+    } finally {
+      unregister();
+    }
+  });
+
   it.each(["provider", "native"] as const)(
     "separates %s auth rejection from refresh failure",
     (kind) => {
@@ -13,7 +36,6 @@ describe("catalog attempt status publication", () => {
         {},
         { key: "synthetic", pluginFingerprint: "synthetic", credentials: {} },
         () => true,
-        () => {},
       );
       const rejected = { provider: "signed-out", status: "auth-rejected" } as const;
       const unavailable = { provider: "unreachable", status: "unavailable" } as const;
@@ -46,7 +68,6 @@ describe("catalog attempt status publication", () => {
       {},
       { key: "synthetic", pluginFingerprint: "synthetic", credentials: {} },
       () => true,
-      () => {},
     );
     const catalog: ModelCatalogSnapshot = reporter.withRefreshStatus({
       entries: [],
@@ -59,7 +80,11 @@ describe("catalog attempt status publication", () => {
     });
     try {
       reporter.setPending(["custom", "sibling"], kind);
-      expect(events).not.toHaveBeenCalled();
+      reporter.setPending(["custom", "sibling"], kind);
+      expect(events).toHaveBeenCalledExactlyOnceWith({
+        phase: "catalog-status",
+        modelFactsChanged: false,
+      });
       reporter.published(["unrelated"], kind, publication);
       expect(catalog.pendingProviders).toEqual(["custom", "sibling"]);
       reporter.published(["custom"], kind, publication);
@@ -70,6 +95,7 @@ describe("catalog attempt status publication", () => {
       expect(catalog.pendingProviders).toBeUndefined();
       reporter.published(undefined, kind, publication);
       expect(events.mock.calls.map(([event]) => event)).toEqual([
+        { phase: "catalog-status", modelFactsChanged: false },
         { phase: "catalog-published", modelFactsChanged: false },
         { phase: "catalog-published", modelFactsChanged: false, refreshStatusChanged: true },
         { phase: "catalog-published", modelFactsChanged: false },

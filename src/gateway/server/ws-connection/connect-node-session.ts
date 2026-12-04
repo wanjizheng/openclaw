@@ -1,5 +1,5 @@
-// Gateway WebSocket node connects reconcile the approved command/capability surface.
 import { getRuntimeConfig } from "../../../config/io.js";
+import type { captureAuthenticatedNodePairingState } from "../../../infra/device-pairing-node-state.js";
 import {
   approveNodePairing,
   beginNodePairingConnect,
@@ -7,59 +7,31 @@ import {
 } from "../../../infra/device-pairing-node.js";
 import { getPairedDevice } from "../../../infra/device-pairing.js";
 import { normalizeNodeApprovalSurfaceList } from "../../../infra/node-pairing-surface.js";
+import { loadVoiceWakeRoutingConfig } from "../../../infra/voicewake-routing.js";
+import { loadVoiceWakeConfig } from "../../../infra/voicewake.js";
+import { recordRemoteNodeInfo, refreshRemoteNodeBins } from "../../../skills/runtime/remote.js";
 import { AUTH_RATE_LIMIT_SCOPE_NODE_PAIRING } from "../../auth-rate-limit.js";
 import { ADMIN_SCOPE, PAIRING_SCOPE, WRITE_SCOPE } from "../../method-scopes.js";
 import { resolveEffectiveComputerUseDescriptor } from "../../node-computer-use-descriptor.js";
 import { reconcileNodePairingOnConnect } from "../../node-connect-reconcile.js";
 import { filterLegacyNodeProtocolFeatures } from "../../node-legacy-protocol-filter.js";
-import type { NodeSessionConnectParams } from "../../node-registry.js";
+import { serializeEventPayload, type NodeSessionConnectParams } from "../../node-registry.js";
 import { withSerializedRateLimitAttempt } from "../../rate-limit-attempt-serialization.js";
+import { formatForLog } from "../../ws-log.js";
+import type { GatewayWsClient } from "../ws-types.js";
 import type {
   DeviceAuthorizedGatewayConnect,
   GatewayConnectPhaseContext,
 } from "./message-handler-types.js";
 
+type AuthenticatedNodePairingState = NonNullable<
+  Awaited<ReturnType<typeof captureAuthenticatedNodePairingState>>
+>;
+
 class NodePairingRateLimitError extends Error {
   constructor(readonly retryAfterMs: number) {
     super("node pairing rate limited");
   }
-}
-
-async function requestNodePairingFromConnect(params: {
-  input: Parameters<typeof requestNodePairing>[0];
-  rateLimiter?: import("../../auth-rate-limit.js").AuthRateLimiter;
-  clientIp?: string;
-  pairedReconnect?: boolean;
-  cleanupClaim?: import("../../../infra/device-pairing-node.js").NodePairingCleanupClaim;
-  reapprovalCoordinator?: import("../../node-reapproval-coordinator.js").NodeReapprovalCoordinator;
-}): Promise<Awaited<ReturnType<typeof requestNodePairing>> | null> {
-  if (params.pairedReconnect) {
-    return params.reapprovalCoordinator
-      ? await params.reapprovalCoordinator.request({
-          input: params.input,
-          cleanupClaim: params.cleanupClaim,
-        })
-      : await requestNodePairing(params.input);
-  }
-  if (!params.rateLimiter) {
-    return await requestNodePairing(params.input);
-  }
-  return await withSerializedRateLimitAttempt({
-    ip: params.clientIp,
-    scope: AUTH_RATE_LIMIT_SCOPE_NODE_PAIRING,
-    run: async () => {
-      const rateCheck = params.rateLimiter?.check(
-        params.clientIp,
-        AUTH_RATE_LIMIT_SCOPE_NODE_PAIRING,
-      );
-      if (rateCheck && !rateCheck.allowed) {
-        throw new NodePairingRateLimitError(rateCheck.retryAfterMs);
-      }
-      const result = await requestNodePairing(params.input);
-      params.rateLimiter?.recordFailure(params.clientIp, AUTH_RATE_LIMIT_SCOPE_NODE_PAIRING);
-      return result;
-    },
-  });
 }
 
 export async function prepareGatewayNodeConnect(
@@ -104,9 +76,10 @@ export async function prepareGatewayNodeConnect(
   // from an allowed network, which must not silently approve its
   // command/capability surface.
   const deviceApprovedNonInteractively =
-    deviceApprovedVia === "silent" ||
-    deviceApprovedVia === "ssh-verified" ||
-    deviceApprovedVia === "bootstrap";
+    !state.authResult.openclawId &&
+    (deviceApprovedVia === "silent" ||
+      deviceApprovedVia === "ssh-verified" ||
+      deviceApprovedVia === "bootstrap");
   let reconciliation: Awaited<ReturnType<typeof reconcileNodePairingOnConnect>>;
   try {
     reconciliation = await reconcileNodePairingOnConnect({
@@ -116,13 +89,35 @@ export async function prepareGatewayNodeConnect(
       reportedClientIp,
       initialSurfaceSilent: deviceApprovedNonInteractively,
       requestPairing: async (input) => {
-        return await requestNodePairingFromConnect({
-          input,
-          rateLimiter: authRateLimiter,
-          clientIp: browserRateLimitClientIp,
-          pairedReconnect: pairedNode !== null,
-          cleanupClaim: pendingNodePairingCleanup.value,
-          reapprovalCoordinator: nodeReapprovalCoordinator,
+        if (pairedNode !== null) {
+          return nodeReapprovalCoordinator
+            ? await nodeReapprovalCoordinator.request({
+                input,
+                cleanupClaim: pendingNodePairingCleanup.value,
+              })
+            : await requestNodePairing(input);
+        }
+        if (!authRateLimiter) {
+          return await requestNodePairing(input);
+        }
+        return await withSerializedRateLimitAttempt({
+          ip: browserRateLimitClientIp,
+          scope: AUTH_RATE_LIMIT_SCOPE_NODE_PAIRING,
+          run: async () => {
+            const rateCheck = authRateLimiter.check(
+              browserRateLimitClientIp,
+              AUTH_RATE_LIMIT_SCOPE_NODE_PAIRING,
+            );
+            if (!rateCheck.allowed) {
+              throw new NodePairingRateLimitError(rateCheck.retryAfterMs);
+            }
+            const result = await requestNodePairing(input);
+            authRateLimiter.recordFailure(
+              browserRateLimitClientIp,
+              AUTH_RATE_LIMIT_SCOPE_NODE_PAIRING,
+            );
+            return result;
+          },
         });
       },
     });
@@ -156,6 +151,7 @@ export async function prepareGatewayNodeConnect(
     !state.isWebchat;
   // Only the initial surface inherits device approval; manifest upgrades still prompt.
   if (
+    !state.authResult.openclawId &&
     (approveLocalSurface ||
       deviceApprovedVia === "ssh-verified" ||
       deviceApprovedVia === "bootstrap") &&
@@ -234,4 +230,84 @@ export async function prepareGatewayNodeConnect(
   });
   connectParams.permissions = reconciliation.effectivePermissions;
   return true;
+}
+
+export function registerGatewayNodeSession(
+  context: GatewayConnectPhaseContext,
+  nextClient: GatewayWsClient,
+  admittedNodePairing: AuthenticatedNodePairingState,
+): void {
+  const { buildRequestContext, logGateway } = context.handler;
+  const { reportedClientIp, runDetachedConnectWork } = context;
+  const pairingGeneration = admittedNodePairing.generation?.key;
+  const requestContext = buildRequestContext();
+  const nodeSession = requestContext.nodeRegistry.register(nextClient, {
+    remoteIp: reportedClientIp,
+    pairingIdentity: admittedNodePairing.identity.key,
+    approvedSurface: admittedNodePairing.approvedSurface,
+    ...(pairingGeneration ? { pairingGeneration } : {}),
+  });
+  recordRemoteNodeInfo({
+    nodeId: nodeSession.nodeId,
+    connId: nodeSession.connId,
+    displayName: nodeSession.displayName,
+    platform: nodeSession.platform,
+    deviceFamily: nodeSession.deviceFamily,
+    commands: nodeSession.commands,
+    remoteIp: nodeSession.remoteIp,
+    pairingGeneration: nodeSession.pairingGeneration,
+  });
+  runDetachedConnectWork(
+    async () => {
+      await refreshRemoteNodeBins({
+        nodeId: nodeSession.nodeId,
+        platform: nodeSession.platform,
+        deviceFamily: nodeSession.deviceFamily,
+        commands: nodeSession.commands,
+        cfg: getRuntimeConfig(),
+        // The node socket is registered before macOS app command handlers finish warming.
+        // Delay only the connect-time probe; later skill refreshes use the live session.
+        readinessDelayMs: 5_000,
+        readinessSignal: context.handler.connectionWork.signal,
+      });
+    },
+    (err) =>
+      logGateway.warn(`remote bin check failed for ${nodeSession.nodeId}: ${formatForLog(err)}`),
+  );
+  const sendConnectSnapshot = async (event: string, payload: unknown) => {
+    if (pairingGeneration) {
+      await requestContext.nodeRegistry.sendEventRawForPairingGeneration(
+        nodeSession.nodeId,
+        pairingGeneration,
+        event,
+        serializeEventPayload(payload),
+      );
+      return;
+    }
+    await requestContext.nodeRegistry.sendEventForPairingIdentity({
+      nodeId: nodeSession.nodeId,
+      connId: nodeSession.connId,
+      pairingIdentity: admittedNodePairing.identity.key,
+      event,
+      payload,
+    });
+  };
+  runDetachedConnectWork(
+    async () => {
+      const cfg = await loadVoiceWakeConfig();
+      await sendConnectSnapshot("voicewake.changed", { triggers: cfg.triggers });
+    },
+    (err) =>
+      logGateway.warn(`voicewake snapshot failed for ${nodeSession.nodeId}: ${formatForLog(err)}`),
+  );
+  runDetachedConnectWork(
+    async () => {
+      const routing = await loadVoiceWakeRoutingConfig();
+      await sendConnectSnapshot("voicewake.routing.changed", { config: routing });
+    },
+    (err) =>
+      logGateway.warn(
+        `voicewake routing snapshot failed for ${nodeSession.nodeId}: ${formatForLog(err)}`,
+      ),
+  );
 }

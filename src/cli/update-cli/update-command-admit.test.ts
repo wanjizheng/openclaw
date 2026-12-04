@@ -1,9 +1,13 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import { readConfigFileSnapshot } from "../../config/io.runtime.js";
+import * as deferredPluginMigrations from "../../infra/deferred-plugin-migrations.js";
+import { resolveOpenClawPackageRootSync } from "../../infra/openclaw-root.js";
 import * as runtimeGuard from "../../infra/runtime-guard.js";
 import {
   isUpdateAdmissionAuthorityEnvKey,
@@ -17,10 +21,12 @@ import * as pluginMigrationResources from "../../plugins/doctor-migration-resour
 import { OPENCLAW_AGENT_SCHEMA_VERSION } from "../../state/openclaw-agent-db-contract.js";
 import { OPENCLAW_STATE_SCHEMA_VERSION } from "../../state/openclaw-state-db-contract.js";
 import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
+import { writeFixtureJsonSync } from "../cli-fixtures.test-support.js";
 import { runCli } from "../run-main.js";
 import { registerUpdateCli } from "../update-cli.js";
 import * as schemaPreflight from "./schema-preflight.js";
 import { updateAdmitCommand } from "./update-command-admit.js";
+import { snapshotUpdateFixtureFiles } from "./update-command-filesystem-snapshot.test-support.js";
 import * as pluginPreflight from "./update-command-plugin-preflight.js";
 
 const forbidden = vi.hoisted(() => ({
@@ -51,7 +57,7 @@ let stdout: string;
 let stderr: string;
 
 function writeConfig(value: unknown) {
-  fs.writeFileSync(configPath, JSON.stringify(value));
+  writeFixtureJsonSync(configPath, value);
 }
 
 function readVerdict(): UpdateAdmissionVerdict {
@@ -61,17 +67,7 @@ function readVerdict(): UpdateAdmissionVerdict {
 }
 
 function snapshotFiles() {
-  return fs
-    .readdirSync(home, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => {
-      const filename = path.join(entry.parentPath, entry.name);
-      return [
-        path.relative(home, filename),
-        fs.readFileSync(filename).toString("hex"),
-        fs.statSync(filename).mode,
-      ];
-    });
+  return snapshotUpdateFixtureFiles(home);
 }
 
 beforeEach(() => {
@@ -91,10 +87,7 @@ beforeEach(() => {
   const stateDir = path.join(home, "profile");
   fs.mkdirSync(root, { recursive: true });
   fs.mkdirSync(stateDir);
-  fs.writeFileSync(
-    path.join(root, "package.json"),
-    JSON.stringify({ name: "openclaw", version: "2026.9.1" }),
-  );
+  writeFixtureJsonSync(path.join(root, "package.json"), { name: "openclaw", version: "2026.9.1" });
   configPath = path.join(stateDir, "openclaw.json");
   contextPath = path.join(home, "context.json");
   context = {
@@ -109,7 +102,7 @@ beforeEach(() => {
     target: { spec: "openclaw@latest", version: null, source: "registry", channel: "stable" },
     request: { yes: true, noRestart: true, acceptCapabilities: false, json: true },
     run: { id: "candidate-admission-fixture" },
-    supervisor: { version: "2026.9.1", host: "fixture", pid: process.pid },
+    supervisor: { version: "2026.9.9", host: "fixture", pid: process.pid },
   };
   for (const key of Object.keys(process.env)) {
     if (isUpdateAdmissionAuthorityEnvKey(key)) {
@@ -143,6 +136,81 @@ afterEach(() => {
 });
 
 describe("candidate update admission", () => {
+  it("admits the legacy Claws preference for candidate Doctor without rewriting config", async () => {
+    writeConfig({
+      gateway: {
+        controlUi: { experimental: { customPlugins: true, chatBubbles: true, claws: true } },
+      },
+    });
+    const before = snapshotFiles();
+    await updateAdmitCommand(contextPath);
+    expect(process.exitCode).toBe(0);
+    expect(readVerdict()).toMatchObject({
+      verdict: "admit",
+      reasons: [],
+      warnings: [{ code: "config-warning", message: expect.stringContaining("legacy fields") }],
+      facts: { checks: expect.arrayContaining([{ name: "config", status: "warn" }]) },
+    });
+    expect(snapshotFiles()).toEqual(before);
+    expect((await readConfigFileSnapshot({ observe: false })).valid).toBe(false);
+  });
+
+  it("attests family config through existing admission without mutation", async () => {
+    writeConfig({ database: { families: { workboard: { engine: "sqlite" } } } });
+    const before = snapshotFiles();
+    await updateAdmitCommand(contextPath);
+    expect(process.exitCode).toBe(0);
+    expect(readVerdict().facts.checks).toContainEqual({ name: "database-families", status: "ok" });
+    expect(snapshotFiles()).toEqual(before);
+  });
+
+  it("admits retained plugin config for Doctor without weakening normal validation", async () => {
+    const pluginId = "pending-settings";
+    const pluginDir = path.join(home, pluginId);
+    fs.mkdirSync(pluginDir);
+    writeFixtureJsonSync(path.join(pluginDir, "package.json"), {
+      name: pluginId,
+      version: "1.0.0",
+      openclaw: { extensions: ["./index.js"] },
+    });
+    writeFixtureJsonSync(path.join(pluginDir, "openclaw.plugin.json"), {
+      id: pluginId,
+      configSchema: {
+        type: "object",
+        properties: { root: { type: "string" } },
+        additionalProperties: false,
+      },
+    });
+    fs.writeFileSync(path.join(pluginDir, "index.js"), "throw new Error('must not activate');\n");
+    writeConfig({
+      plugins: {
+        load: { paths: [pluginDir] },
+        allow: [pluginId],
+        entries: { [pluginId]: { enabled: true, config: { legacyRoot: "/retained/source" } } },
+      },
+    });
+    vi.spyOn(deferredPluginMigrations, "readDeferredPluginMigrationsAsync").mockResolvedValue([
+      {
+        pluginId,
+        reason: "The owning plugin repair has not completed.",
+        command: "openclaw doctor --fix",
+        requiresDoctorInspection: true,
+        configPaths: [["plugins", "entries", pluginId, "config"]],
+        validationExcludedPaths: [["plugins", "entries", pluginId, "config", "legacyRoot"]],
+      },
+    ]);
+    const before = snapshotFiles();
+
+    await updateAdmitCommand(contextPath);
+
+    expect(process.exitCode).toBe(0);
+    expect(readVerdict()).toMatchObject({ verdict: "admit", reasons: [] });
+    expect(snapshotFiles()).toEqual(before);
+    // Candidate runtime still requires canonical settings; only update admission carries the debt.
+    expect((await readConfigFileSnapshot({ observe: false })).valid).toBe(false);
+    expect(fs.readFileSync(configPath, "utf8")).toContain('"legacyRoot":"/retained/source"');
+  });
+
   it.each(["retired call log", "Cannot inspect source: EACCES"])(
     "returns a published-driver refusal for plugin state failure: %s",
     async (message) => {
@@ -161,6 +229,122 @@ describe("candidate update admission", () => {
           }),
         ],
       });
+      expect(stderr).toBe("");
+      expect(snapshotFiles()).toEqual(before);
+    },
+  );
+
+  it.each([
+    {
+      supervisor: "2026.9.8",
+      entries: 50_001,
+      refused: true,
+      spec: "openclaw@2026.9.9",
+      manualSpec: "openclaw@2026.9.9",
+    },
+    {
+      supervisor: "2026.9.8",
+      entries: 50_001,
+      refused: true,
+      spec: "openclaw@next",
+      manualSpec: "openclaw@next",
+    },
+    {
+      supervisor: "2026.9.8",
+      entries: 50_001,
+      refused: true,
+      spec: "2026.9.9",
+      manualSpec: "openclaw@2026.9.9",
+    },
+    {
+      supervisor: "2026.9.8-beta.1",
+      entries: 50_001,
+      refused: true,
+      spec: "openclaw",
+      manualSpec: "openclaw@beta",
+    },
+    {
+      supervisor: "2026.9.8",
+      entries: 50_001,
+      refused: true,
+      spec: "openclaw@latest; echo unexpected",
+      manualSpec: null,
+    },
+    { supervisor: "2026.9.8", entries: 50_001, refused: true },
+    { supervisor: "2026.9.8-beta.1", entries: 50_001, refused: true },
+    { supervisor: "2026.8.99", entries: 50_001, refused: true },
+    { supervisor: "2026.9.8", entries: 50_000, refused: false },
+    { supervisor: "2026.9.9-beta.1", entries: 50_000, refused: false },
+    { supervisor: "2026.9.10", entries: 50_000, refused: false },
+    { supervisor: "unparseable", entries: 50_000, refused: false },
+  ])(
+    "checks a $entries-entry candidate for shipped supervisor $supervisor (refused=$refused, spec=$spec)",
+    async ({
+      supervisor,
+      entries,
+      refused,
+      spec = "openclaw@latest",
+      manualSpec = "openclaw@latest",
+    }) => {
+      context.supervisor.version = supervisor;
+      context.target.channel = supervisor.includes("beta") ? "beta" : "stable";
+      context.target.spec = spec;
+      writeFixtureJsonSync(contextPath, context);
+      const candidateRoot = resolveOpenClawPackageRootSync({ moduleUrl: import.meta.url })!;
+      expect(candidateRoot).not.toBe(root);
+      const inventory = path.join(home, "candidate-inventory");
+      const dependencies = path.join(inventory, "node_modules");
+      fs.mkdirSync(dependencies, { recursive: true });
+      fs.writeFileSync(path.join(inventory, "package.json"), "{}");
+      fs.writeFileSync(path.join(dependencies, ".package-lock.json"), "{}");
+      fs.symlinkSync(dependencies, path.join(inventory, "linked"), "junction");
+      const rootEntries = fs.readdirSync(inventory, { withFileTypes: true });
+      const [hiddenLockfile] = fs.readdirSync(dependencies, { withFileTypes: true });
+      const opendir = fsp.opendir.bind(fsp);
+      let discovered = 0;
+      vi.spyOn(fsp, "opendir").mockImplementation(async (...args) => {
+        const file = String(args[0]);
+        const isRoot = file === candidateRoot;
+        if (!isRoot && file !== path.join(candidateRoot, "node_modules")) {
+          return opendir(...args);
+        }
+        const directory = await opendir(isRoot ? inventory : dependencies);
+        const reader: { read(): Promise<fs.Dirent | null> } = directory;
+        let returned = 0;
+        vi.spyOn(reader, "read").mockImplementation(async () => {
+          const entry = isRoot
+            ? rootEntries[returned++]
+            : returned++ < entries - rootEntries.length - 1
+              ? hiddenLockfile
+              : undefined;
+          if (entry) {
+            discovered++;
+          }
+          return entry ?? null;
+        });
+        return directory;
+      });
+      const before = snapshotFiles();
+
+      await updateAdmitCommand(contextPath);
+
+      expect(process.exitCode).toBe(refused ? 3 : 0);
+      expect(readVerdict()).toMatchObject({
+        verdict: refused ? "refuse" : "admit",
+        reasons: refused
+          ? [
+              {
+                code: "installed-updater-tree-limit",
+                message: expect.stringContaining("50,000 entries"),
+                nextAction: manualSpec
+                  ? `Run npm i -g ${manualSpec} manually because the installed updater cannot stage packages of this size.`
+                  : "Install the requested package manually because the installed updater cannot stage packages of this size.",
+              },
+            ]
+          : [],
+      });
+      const scansTree = ["2026.9.8", "2026.9.8-beta.1", "2026.8.99"].includes(supervisor);
+      expect(discovered).toBe(scansTree ? Math.min(entries, 50_001) - 1 : 0);
       expect(stderr).toBe("");
       expect(snapshotFiles()).toEqual(before);
     },
@@ -231,8 +415,15 @@ describe("candidate update admission", () => {
     "session-delivery-queue/failed/failed.json",
     "delivery-queue/sent.delivered",
     "plugins/installs.json",
+    "settings/voicewake.json",
+    "settings/voicewake-routing.json",
+    "bindings/current-conversations.json",
+    "acp/event-ledger.json",
+    "acp/event-ledger.json.doctor-import",
+    "restart-sentinel.json",
+    "restart-sentinel.json.doctor-importing",
   ])(
-    "refuses retired %s before a published updater can activate the candidate",
+    "preserves retired %s and requires importable sources to be repaired first",
     async (relative) => {
       const stateDir = path.dirname(configPath);
       const custom = relative.startsWith("custom-cron/");
@@ -246,21 +437,33 @@ describe("candidate update admission", () => {
 
       await updateAdmitCommand(contextPath);
 
-      expect(process.exitCode).toBe(3);
-      expect(readVerdict()).toMatchObject({
-        verdict: "refuse",
-        reasons: [
-          expect.objectContaining({
-            code: "retired-state-format",
-            message: expect.stringContaining("Upgrade through OpenClaw 2026.9.7"),
-          }),
-        ],
-        facts: {
-          checks: expect.arrayContaining([
-            { name: "state-format", status: "refuse", detail: expect.any(String) },
-          ]),
-        },
-      });
+      const importable =
+        relative.startsWith("settings/") ||
+        relative.startsWith("bindings/") ||
+        relative.endsWith("jobs.json") ||
+        relative.endsWith("jobs-state.json");
+      expect(process.exitCode).toBe(importable ? 3 : 0);
+      expect(readVerdict()).toMatchObject(
+        importable
+          ? {
+              verdict: "refuse",
+              reasons: [
+                expect.objectContaining({
+                  code: "retired-state-format",
+                  message: expect.stringContaining("doctor --fix"),
+                }),
+              ],
+            }
+          : {
+              verdict: "admit",
+              reasons: [],
+              facts: {
+                checks: expect.arrayContaining([
+                  { name: "state-format", status: "warn", detail: expect.any(String) },
+                ]),
+              },
+            },
+      );
       expect(stderr).toBe("");
       expect(snapshotFiles()).toEqual(before);
       expect(fs.existsSync(resolveOpenClawStateSqlitePath())).toBe(false);
@@ -279,7 +482,7 @@ describe("candidate update admission", () => {
     { selector: "default", store: "other-id" },
     { selector: "config", store: "other-id" },
   ])(
-    "admits retired OAuth selected by $selector only when no legacy profile references it ($store store)",
+    "inspects retired OAuth selected by $selector without hiding config errors ($store store)",
     async ({ selector, store: storeKind }) => {
       const stateDir = path.dirname(configPath);
       const oauthDir =
@@ -294,7 +497,7 @@ describe("candidate update admission", () => {
       } else if (selector === "environment") {
         vi.stubEnv("OPENCLAW_OAUTH_DIR", oauthDir);
       } else if (selector === "prefixed-include") {
-        fs.writeFileSync(path.join(stateDir, "auth-selector.json"), JSON.stringify(selected));
+        writeFixtureJsonSync(path.join(stateDir, "auth-selector.json"), selected);
         fs.writeFileSync(configPath, 'unexpected prefix\n{"$include":"auth-selector.json"}');
       } else if (selector !== "default") {
         fs.writeFileSync(
@@ -314,50 +517,50 @@ describe("candidate update admission", () => {
         fs.mkdirSync(store, { recursive: true });
       } else {
         fs.mkdirSync(path.dirname(store), { recursive: true });
-        fs.writeFileSync(
-          store,
-          JSON.stringify({
-            version: 1,
-            profiles: {
-              "openai-codex:default": {
-                type: "oauth",
+        writeFixtureJsonSync(store, {
+          version: 1,
+          profiles: {
+            "openai-codex:default": {
+              type: "oauth",
+              provider: "openai-codex",
+              oauthRef: {
+                source: "openclaw-credentials",
                 provider: "openai-codex",
-                oauthRef: {
-                  source: "openclaw-credentials",
-                  provider: "openai-codex",
-                  id: (storeKind === "referenced" ? "a" : "c").repeat(32),
-                },
+                id: (storeKind === "referenced" ? "a" : "c").repeat(32),
               },
             },
-          }),
-        );
+          },
+        });
       }
       const before = snapshotFiles();
 
       await updateAdmitCommand(contextPath);
 
-      expect(process.exitCode).toBe(storeKind === "other-id" ? 0 : 3);
+      const invalidConfig = selector.startsWith("prefixed-");
+      expect(process.exitCode).toBe(storeKind !== "other-id" || invalidConfig ? 3 : 0);
       expect(readVerdict()).toMatchObject(
-        storeKind === "other-id"
-          ? { verdict: "admit", reasons: [] }
-          : {
-              verdict: "refuse",
-              reasons: [
-                expect.objectContaining({
-                  code: "retired-state-format",
-                  message: expect.stringContaining(
-                    storeKind === "referenced"
-                      ? "Upgrade through OpenClaw 2026.9.7"
-                      : `Cannot inspect potentially retired state at ${store}`,
-                  ),
-                }),
-              ],
-              facts: {
-                checks: expect.arrayContaining([
-                  { name: "state-format", status: "refuse", detail: expect.any(String) },
-                ]),
+        invalidConfig
+          ? { verdict: "refuse", reasons: [expect.objectContaining({ code: "invalid-config" })] }
+          : storeKind === "other-id"
+            ? { verdict: "admit", reasons: [] }
+            : {
+                verdict: "refuse",
+                reasons: [
+                  expect.objectContaining({
+                    code: "retired-state-format",
+                    message: expect.stringContaining(
+                      storeKind === "unreadable"
+                        ? `Cannot inspect potentially retired state at ${store}`
+                        : "doctor --fix",
+                    ),
+                  }),
+                ],
+                facts: {
+                  checks: expect.arrayContaining([
+                    { name: "state-format", status: "refuse", detail: expect.any(String) },
+                  ]),
+                },
               },
-            },
       );
       expect(stderr).toBe("");
       expect(snapshotFiles()).toEqual(before);
@@ -365,7 +568,21 @@ describe("candidate update admission", () => {
     },
   );
 
+  it("admits despite a leftover update-check cache", async () => {
+    const filename = path.join(path.dirname(configPath), "update-check.json");
+    fs.writeFileSync(filename, '{"lastAvailableVersion":"2026.9.7"}\n');
+    const before = snapshotFiles();
+
+    await updateAdmitCommand(contextPath);
+
+    expect(process.exitCode).toBe(0);
+    expect(readVerdict()).toMatchObject({ verdict: "admit", reasons: [] });
+    expect(stderr).toBe("");
+    expect(snapshotFiles()).toEqual(before);
+  });
+
   it("uses the explicit installed root and emits one JSON verdict without creating live state", async () => {
+    vi.spyOn(runtimeGuard, "nodeVersionSatisfiesEngine").mockReturnValue(true);
     const before = snapshotFiles();
     const program = new Command().name("openclaw");
     registerUpdateCli(program);
@@ -547,24 +764,18 @@ describe("candidate update admission", () => {
     async (shape) => {
       const pluginDir = path.join(home, "older-whatsapp");
       fs.mkdirSync(pluginDir);
-      fs.writeFileSync(
-        path.join(pluginDir, "package.json"),
-        JSON.stringify({
-          name: "@openclaw/whatsapp",
-          version: "2026.9.7",
-          openclaw: { extensions: ["./index.js"] },
-        }),
-      );
-      fs.writeFileSync(
-        path.join(pluginDir, "openclaw.plugin.json"),
-        JSON.stringify({
-          id: "whatsapp",
-          channels: ["whatsapp"],
-          configSchema: { type: "object", additionalProperties: false },
-          channelConfigs: { whatsapp: { schema: { type: "object" } } },
-          doctorContract: { configRepair: true },
-        }),
-      );
+      writeFixtureJsonSync(path.join(pluginDir, "package.json"), {
+        name: "@openclaw/whatsapp",
+        version: "2026.9.7",
+        openclaw: { extensions: ["./index.js"] },
+      });
+      writeFixtureJsonSync(path.join(pluginDir, "openclaw.plugin.json"), {
+        id: "whatsapp",
+        channels: ["whatsapp"],
+        configSchema: { type: "object", additionalProperties: false },
+        channelConfigs: { whatsapp: { schema: { type: "object" } } },
+        doctorContract: { configRepair: true },
+      });
       fs.writeFileSync(
         path.join(pluginDir, "index.js"),
         "throw new Error('admission must not activate the plugin');\n",
@@ -671,25 +882,19 @@ module.exports = {
   it("validates plugin compatibility against the candidate despite inherited host identity", async () => {
     const pluginDir = path.join(home, "version-sensitive-plugin");
     fs.mkdirSync(pluginDir);
-    fs.writeFileSync(
-      path.join(pluginDir, "package.json"),
-      JSON.stringify({
-        name: "candidate-version-fixture",
-        version: "1.0.0",
-        openclaw: { extensions: ["./index.js"], compat: { pluginApi: ">=2026.1.0" } },
-      }),
-    );
-    fs.writeFileSync(
-      path.join(pluginDir, "openclaw.plugin.json"),
-      JSON.stringify({
-        id: "candidate-version-fixture",
-        configSchema: {
-          type: "object",
-          properties: { enabled: { type: "boolean" } },
-          additionalProperties: false,
-        },
-      }),
-    );
+    writeFixtureJsonSync(path.join(pluginDir, "package.json"), {
+      name: "candidate-version-fixture",
+      version: "1.0.0",
+      openclaw: { extensions: ["./index.js"], compat: { pluginApi: ">=2026.1.0" } },
+    });
+    writeFixtureJsonSync(path.join(pluginDir, "openclaw.plugin.json"), {
+      id: "candidate-version-fixture",
+      configSchema: {
+        type: "object",
+        properties: { enabled: { type: "boolean" } },
+        additionalProperties: false,
+      },
+    });
     fs.writeFileSync(
       path.join(pluginDir, "index.js"),
       "throw new Error('metadata inspection must not activate plugins');\n",

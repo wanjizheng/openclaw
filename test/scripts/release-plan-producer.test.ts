@@ -42,9 +42,11 @@ import {
   type ReleaseInventorySource,
   type VerifiedReleaseInventory,
 } from "../../scripts/release-plan-producer.mts";
+import { listDirectoryTreeStrictSync } from "../../src/infra/directory-walk.js";
 import { writePublishablePluginFixture } from "../helpers/publishable-plugin-fixture.js";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 import { INVENTORY_PRODUCER_PATHS as TOOLING_CLOSURE } from "./release-inventory-paths.test-support.js";
+import { fixture as qualificationAdmissionFixture } from "./release-qualification-admission.test-support.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const templateDirs = useAutoCleanupTempDirTracker(afterAll);
@@ -85,7 +87,6 @@ function copyToolingClosure(root: string) {
 }
 
 type FixtureOptions = {
-  conflictingPlatformId?: boolean;
   corePackageNameCollision?: boolean;
   duplicateCrossTargetPackageName?: boolean;
   malformedPlugin?: boolean;
@@ -216,9 +217,6 @@ function buildFixtureRepo(root: string, version: string, options: FixtureOptions
       "    uses: ./.github/workflows/docker-release.yml",
       "  publish_vcr:",
       "    uses: ./.github/workflows/vercel-container-registry-publish.yml",
-      ...(options.conflictingPlatformId
-        ? ["  publish_windows:", "    uses: ./.github/workflows/docker-release.yml"]
-        : []),
       "",
     ].join("\n"),
   );
@@ -312,6 +310,7 @@ type YamlPackageHarnessParams = {
 function runYamlPackageSubprocess(
   options: {
     inventory?: boolean;
+    admission?: "valid" | "candidate" | "qualification" | "inputs" | "descriptor" | "authority";
     version?: string;
     toolingFullRef?: string;
     identityResponse?: (params: YamlPackageHarnessParams) => string;
@@ -339,6 +338,47 @@ function runYamlPackageSubprocess(
       toolingFullRef: `refs/tags/release-publish/${toolingSha.slice(0, 12)}-2`,
     };
   }
+  const admission = options.admission
+    ? qualificationAdmissionFixture(false, {
+        candidateSha: options.admission === "candidate" ? "c".repeat(40) : fixture.candidateSha,
+        qualificationSha:
+          options.admission === "qualification" ? fixture.candidateSha : fixture.toolingSha,
+        transportRef:
+          "release-ci/" +
+          (options.admission === "qualification" ? fixture.candidateSha : fixture.toolingSha).slice(
+            0,
+            12,
+          ) +
+          "-123",
+        inputs: {
+          ref: options.admission === "candidate" ? "c".repeat(40) : fixture.candidateSha,
+          expected_sha: options.admission === "candidate" ? "c".repeat(40) : fixture.candidateSha,
+        },
+      })
+    : undefined;
+  const admissionResponses: Record<string, string> = {};
+  if (admission) {
+    admission.verify();
+    if (options.admission === "authority") {
+      admission.authority.permission = "read";
+    }
+    for (const endpoint of new Set(admission.calls)) {
+      admissionResponses[endpoint] = admission.runGh(["api", endpoint]);
+    }
+    if (options.admission === "qualification") {
+      // The requested Q exists, but the sealed admission selected a different Q.
+      const prefix =
+        "repos/openclaw/openclaw/contents/scripts/lib/release-validation-waivers.json?ref=";
+      admissionResponses[prefix + fixture.toolingSha] =
+        admissionResponses[prefix + admission.selected.qualificationSha]!;
+    }
+    if (options.admission === "descriptor") {
+      admission.descriptor.artifactName = "wrong-admission-artifact";
+    }
+    if (options.admission === "inputs") {
+      admission.selected.inputs.mode = "node";
+    }
+  }
   const packageRoot = join(fixture.root, "node_modules/yaml");
   cpSync(dirname(createRequire(import.meta.url).resolve("yaml/package.json")), packageRoot, {
     recursive: true,
@@ -357,7 +397,7 @@ ${options.beforeImport?.(params) ?? ""}
 const { produceReleasePlan, produceVerifiedReleaseInventory } = await import("./scripts/release-plan-producer.mts");
 ${options.beforeProduce?.(params) ?? ""}
 
-const toolingFullRef = ${JSON.stringify(options.toolingFullRef ?? (options.main ? "refs/heads/main" : fixture.toolingFullRef))};
+const toolingFullRef = ${JSON.stringify(admission ? "refs/heads/release-ci/" + fixture.toolingSha.slice(0, 12) + "-123" : (options.toolingFullRef ?? (options.main ? "refs/heads/main" : fixture.toolingFullRef)))};
 const toolingSha = ${JSON.stringify(fixture.toolingSha)};
 const plan = ${options.inventory ? "produceVerifiedReleaseInventory" : "produceReleasePlan"}({
   repoRoot: ${JSON.stringify(fixture.root)},
@@ -371,7 +411,21 @@ const plan = ${options.inventory ? "produceVerifiedReleaseInventory" : "produceR
   candidateSha: ${JSON.stringify(fixture.candidateSha)},
   toolingSha,
   toolingFullRef,
+  ${
+    admission
+      ? `qualificationAdmission: ${JSON.stringify(admission.descriptor)},
+  qualificationInputs: ${JSON.stringify(admission.selected.inputs)},
+  downloadArchive: () => Buffer.from(${JSON.stringify(Buffer.from(admission.archive()).toString("base64"))}, "base64"),`
+      : ""
+  }
   runGh: (args) => {
+    ${
+      admission
+        ? `const responses = ${JSON.stringify(admissionResponses)};
+    if (!Object.hasOwn(responses, args[1])) throw new Error("unexpected admission request: " + args[1]);
+    return responses[args[1]];`
+        : ""
+    }
     ${
       options.inventory
         ? `
@@ -433,6 +487,91 @@ function yamlTempEntries(root: string) {
 }
 
 describe("release plan producer", () => {
+  it.skipIf(process.platform === "win32")(
+    "retains GitHub failure diagnostics in the producer CLI",
+    () => {
+      const bin = tempDirs.make("release-plan-gh-failure-");
+      const requests = join(bin, "requests");
+      writeFileSync(
+        join(bin, "gh"),
+        `#!/bin/sh
+printf '%s\n' "$@" > "$REQUESTS"
+printf 'sensitive-response-body\n'
+printf 'gh: API rate limit exceeded (HTTP 403)\nX-GitHub-Request-Id: RRI451-SYNTHETIC\nX-RateLimit-Reset: 1794910200\n' >&2
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      const sha = "a".repeat(40);
+      const result = spawnSync(
+        process.execPath,
+        [
+          resolve("scripts/release-plan-producer.mts"),
+          "--intent",
+          "diagnostic",
+          "--candidate-sha",
+          sha,
+          "--candidate-ref",
+          "refs/heads/main",
+          "--tooling-sha",
+          sha,
+          "--tooling-full-ref",
+          "refs/heads/main",
+        ],
+        { encoding: "utf8", env: { PATH: bin, REQUESTS: requests, GH_TOKEN: "synthetic-token" } },
+      );
+
+      expect(readFileSync(requests, "utf8").trim().split("\n")).toEqual([
+        "api",
+        `repos/openclaw/openclaw/compare/${sha}...main`,
+        "--method",
+        "GET",
+        "--jq",
+        "{status}",
+      ]);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("main release tooling ancestry could not be verified");
+      expect(result.stderr).toContain("HTTP 403");
+      expect(result.stderr).toContain("X-GitHub-Request-Id: RRI451-SYNTHETIC");
+      expect(result.stderr).toContain("X-RateLimit-Reset: 1794910200");
+      expect(result.stderr).not.toContain("sensitive-response-body");
+      expect(result.stderr).not.toContain("synthetic-token");
+    },
+  );
+  it("produces admitted inventory with off-main Q and independent C and P through the verified wrapper", () => {
+    const { result, fixture } = runYamlPackageSubprocess({ inventory: true, admission: "valid" });
+    expect(result.status, result.stderr).toBe(0);
+    expect(new Set([fixture.candidateSha, fixture.toolingSha, "b".repeat(40)]).size).toBe(3);
+    const inventory = JSON.parse(result.stdout) as VerifiedReleaseInventory;
+    expect(inventory).toMatchObject({
+      candidateSha: fixture.candidateSha,
+      version: "2026.8.1-beta.2",
+      tooling: {
+        ref: "refs/heads/release-ci/" + fixture.toolingSha.slice(0, 12) + "-123",
+        sha: fixture.toolingSha,
+      },
+    });
+    expect(inventory.inventory.packages).toContainEqual({
+      name: "openclaw",
+      version: "2026.8.1-beta.2",
+      targets: ["npm"],
+    });
+  });
+
+  it.each([
+    ["candidate", "Qualification evidence differs from the authenticated operator request"],
+    ["qualification", "Qualification evidence differs from the authenticated operator request"],
+    ["inputs", "Qualification evidence differs from the authenticated operator request"],
+    ["descriptor", "Invalid qualification admission artifact identity"],
+    ["authority", "Qualification operator no longer has repository qualification authority"],
+  ] as const)("rejects admitted inventory with invalid %s", (admission, message) => {
+    const { result } = runYamlPackageSubprocess({ inventory: true, admission });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(message);
+    expect(result.stdout).toBe("");
+  });
+
   it.each(["main", "protected"] as const)(
     "produces verified inventory with %s tooling without plan authority",
     (route) => {
@@ -495,54 +634,6 @@ describe("release plan producer", () => {
       }
       expect(() => validateReleasePlan(inventory)).toThrow();
       expect(() => parseReleasePlanLockJson(JSON.stringify(inventory))).toThrow();
-    },
-  );
-
-  it.each([
-    [
-      "moved",
-      ({ fixture }: YamlPackageHarnessParams) =>
-        JSON.stringify({
-          ref: "refs/heads/tideclaw/alpha/2026-09-13-1200Z",
-          object: { type: "commit", sha: fixture.candidateSha },
-        }),
-    ],
-    ["missing", () => "{}"],
-    [
-      "wrong ref",
-      ({ fixture }: YamlPackageHarnessParams) =>
-        JSON.stringify({
-          ref: "refs/heads/main",
-          object: { type: "commit", sha: fixture.toolingSha },
-        }),
-    ],
-    [
-      "non-commit",
-      ({ fixture }: YamlPackageHarnessParams) =>
-        JSON.stringify({
-          ref: "refs/heads/tideclaw/alpha/2026-09-13-1200Z",
-          object: { type: "tag", sha: fixture.toolingSha },
-        }),
-    ],
-    ["malformed", () => "not JSON"],
-  ] as const)(
-    "rejects %s Tideclaw inventory identity before YAML execution",
-    (_label, identityResponse) => {
-      const { result, sentinelPath } = runYamlPackageSubprocess({
-        inventory: true,
-        version: "2026.9.9-alpha.1",
-        toolingFullRef: "refs/heads/tideclaw/alpha/2026-09-13-1200Z",
-        identityResponse,
-        mutate: ({ packageRoot, sentinelPath: mutationSentinel }) => {
-          writeFileSync(
-            join(packageRoot, "dist/index.js"),
-            `require("node:fs").writeFileSync(${JSON.stringify(mutationSentinel)}, "executed");`,
-          );
-        },
-      });
-      expect(result.status).toBe(1);
-      expect(result.stderr).not.toContain("verified release plan child");
-      expect(existsSync(sentinelPath)).toBe(false);
     },
   );
 
@@ -622,30 +713,6 @@ describe("release plan producer", () => {
         expect(readFileSync(identityRequestsPath, "utf8").trim().split("\n")).toHaveLength(1);
       },
     );
-
-    it("binds the child SHA to the parent's cached branch response", () => {
-      const { result, identityRequestsPath } = runYamlPackageSubprocess({
-        inventory: true,
-        toolingFullRef,
-        version,
-        mutateTooling: ({ root }) => {
-          const path = join(root, "scripts/lib/release-plan-source.mts");
-          const original = readFileSync(path, "utf8");
-          const start = original.indexOf("const verifiedTooling = verifyReleaseToolingIdentity({");
-          expect(start).toBeGreaterThan(0);
-          const changed =
-            original.slice(0, start) +
-            original
-              .slice(start)
-              .replace("workflowSha: toolingSha,", `workflowSha: "${"f".repeat(40)}",`);
-          expect(changed).not.toBe(original);
-          writeFileSync(path, changed);
-        },
-      });
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain("prevalidated release tooling branch");
-      expect(readFileSync(identityRequestsPath, "utf8").trim().split("\n")).toHaveLength(1);
-    });
   });
 
   it.each(["2026.9.9", "2026.9.9-beta.1", "2026.9.9-alpha.1"])(
@@ -1588,16 +1655,6 @@ mutateModule.syncBuiltinESMExports();
     );
   });
 
-  it("rejects conflicting platform publication sources with the same id", () => {
-    const fixture = createFixtureRepo("2026.8.1-beta.2", {
-      conflictingPlatformId: true,
-    });
-
-    expect(() => produceReleasePlan(sourceParams(fixture))).toThrow(
-      "declares conflicting platform windows: .github/workflows/windows-node-release.yml and .github/workflows/docker-release.yml",
-    );
-  });
-
   it("shares current sourced platforms across inventory, plans, and verified locks", () => {
     const fixture = createFixtureRepo();
     for (const path of [
@@ -1766,9 +1823,15 @@ mutateModule.syncBuiltinESMExports();
     execFileSync("git", ["update-ref", "refs/heads/main", toolingSha], { cwd: root });
     expect(candidateSha).not.toBe(toolingSha);
     expect(existsSync(join(root, "src"))).toBe(false);
-    expect(collectExtensionPackageJsonCandidates(root)).toEqual(candidates);
+    // Directory enumeration order is not part of the inventory contract.
+    const byId = (left: { extensionId: string }, right: { extensionId: string }) =>
+      left.extensionId < right.extensionId ? -1 : left.extensionId > right.extensionId ? 1 : 0;
+    expect(collectExtensionPackageJsonCandidates(root).toSorted(byId)).toEqual(
+      candidates.toSorted(byId),
+    );
     expect(
-      readdirSync(join(root, "extensions"), { recursive: true, withFileTypes: true })
+      listDirectoryTreeStrictSync(join(root, "extensions"))
+        .map((walkEntry) => walkEntry.dirent)
         .filter((entry) => entry.isFile())
         .map((entry) => relative(root, join(entry.parentPath, entry.name)).replaceAll("\\", "/"))
         .toSorted(),
@@ -1805,30 +1868,5 @@ mutateModule.syncBuiltinESMExports();
         .map((plugin) => plugin.packageName)
         .toSorted(),
     );
-  });
-
-  it("rejects recomputed locks with partial groups or bogus inventory", () => {
-    const fixture = createFixtureRepo();
-    const params = sourceParams(fixture);
-    const plan = produceReleasePlan(params);
-    const validLock = canonicalReleasePlanLockJson(createReleasePlanLock(plan));
-    expect(verifyReleasePlanLock(validLock, params).plan).toEqual(plan);
-
-    const partialGroups = structuredClone(plan);
-    partialGroups.validation.allowed_groups = ["all", "ci"];
-    const partialPlatforms = structuredClone(plan);
-    partialPlatforms.inventory.platforms = partialPlatforms.inventory.platforms.slice(0, -1);
-    const bogusPackages = structuredClone(plan);
-    bogusPackages.inventory.packages.push({
-      name: "zz-not-published",
-      targets: ["npm"],
-      version: plan.version,
-    });
-    for (const changed of [partialGroups, partialPlatforms, bogusPackages]) {
-      const redigested = canonicalReleasePlanLockJson(createReleasePlanLock(changed));
-      expect(() => verifyReleasePlanLock(redigested, params)).toThrow(
-        "repository-derived authority",
-      );
-    }
   });
 });

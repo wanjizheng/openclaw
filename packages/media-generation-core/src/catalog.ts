@@ -1,16 +1,13 @@
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { normalizeUniqueTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
 
-/** Catalog kind for generated media model entries. */
 export type MediaGenerationCatalogKind =
   | "image_generation"
   | "video_generation"
   | "music_generation";
 
-/** Source for a media generation catalog entry. */
 export type MediaGenerationCatalogSource = "static" | "live" | "cache" | "configured";
 
-/** Media generation model catalog entry. */
 export type MediaGenerationCatalogEntry<TCapabilities = unknown> = {
   kind: MediaGenerationCatalogKind;
   provider: string;
@@ -42,10 +39,10 @@ export type MediaGenerationCatalogProvider<TCapabilities = unknown> = {
   defaultModel?: string;
   models?: readonly string[];
   capabilities: TCapabilities;
+  capabilitiesByModel?: Readonly<Record<string, TCapabilities>>;
   catalogByModel?: Readonly<Record<string, MediaGenerationCatalogModelEntry<TCapabilities>>>;
 };
 
-/** Synthesize static catalog entries from provider metadata. */
 export function synthesizeMediaGenerationCatalogEntries<TCapabilities>(params: {
   kind: MediaGenerationCatalogKind;
   provider: MediaGenerationCatalogProvider<TCapabilities>;
@@ -53,13 +50,24 @@ export function synthesizeMediaGenerationCatalogEntries<TCapabilities>(params: {
 }): Array<MediaGenerationCatalogEntry<TCapabilities>> {
   const defaultModel = normalizeOptionalString(params.provider.defaultModel);
   return listMediaGenerationProviderModels(params.provider).map((model) => {
-    const modelCatalogEntry = params.provider.catalogByModel?.[model];
+    const modelCatalogEntry =
+      params.provider.catalogByModel && Object.hasOwn(params.provider.catalogByModel, model)
+        ? params.provider.catalogByModel[model]
+        : undefined;
+    const modelCapabilitiesOverride =
+      params.provider.capabilitiesByModel &&
+      Object.hasOwn(params.provider.capabilitiesByModel, model)
+        ? params.provider.capabilitiesByModel[model]
+        : undefined;
     const entry: MediaGenerationCatalogEntry<TCapabilities> = {
       kind: params.kind,
       provider: params.provider.id,
       model,
       source: "static",
-      capabilities: modelCatalogEntry?.capabilities ?? params.provider.capabilities,
+      capabilities:
+        modelCatalogEntry?.capabilities ??
+        modelCapabilitiesOverride ??
+        params.provider.capabilities,
     };
     if (params.provider.label) {
       entry.label = params.provider.label;

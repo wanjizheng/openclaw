@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildCodeSpanIndex } from "./code-spans.js";
-import { findMarkdownCodeRegions, findMarkdownCodeSpans } from "./reasoning-tags.js";
+import { buildCodeSpanIndex, createInlineCodeState } from "./code-spans.js";
+import { findMarkdownCodeRegions } from "./reasoning-tags.js";
 
 describe("buildCodeSpanIndex", () => {
   it("supports backward queries over inline code that encloses a fence", () => {
@@ -24,11 +24,60 @@ describe("buildCodeSpanIndex", () => {
       ),
     ).toEqual([false, true, true, false, true]);
   });
+
+  it("keeps an inline backtick run intact when a chunk boundary splits it", () => {
+    const text = "`` ``";
+    const expected = buildCodeSpanIndex(text);
+    const first = buildCodeSpanIndex("`", createInlineCodeState());
+    const second = buildCodeSpanIndex("` ``", first.inlineState);
+
+    expect(expected.isInside(2)).toBe(true);
+    expect(second.isInside(1)).toBe(expected.isInside(2));
+    expect(second.inlineState.open).toBe(false);
+  });
+
+  it("carries a split backtick run across an empty chunk", () => {
+    const first = buildCodeSpanIndex("`", createInlineCodeState());
+    const empty = buildCodeSpanIndex("", first.inlineState);
+    const last = buildCodeSpanIndex("` ``", empty.inlineState);
+
+    expect(last.isInside(1)).toBe(true);
+    expect(last.inlineState.open).toBe(false);
+  });
+
+  it.each(["x````b", "``a`b``", "\\` literal", "`one` ``two``"])(
+    "matches the one-shot index for one-character chunks: %j",
+    (text) => {
+      const expected = buildCodeSpanIndex(text);
+      let state = createInlineCodeState();
+      for (let offset = 0; offset < text.length; offset += 1) {
+        const chunk = text.charAt(offset);
+        const index = buildCodeSpanIndex(chunk, state);
+        expect(index.isInside(0), `offset ${offset} in ${JSON.stringify(text)}`).toBe(
+          expected.isInside(offset),
+        );
+        state = index.inlineState;
+      }
+      expect(state.open).toBe(expected.inlineState.open);
+      expect(state.ticks).toBe(expected.inlineState.ticks);
+    },
+  );
+
+  it.each(["opener", "closer"])("tracks a mid-line %s split with both scanner states", (kind) => {
+    const text = "note: ``word`` after";
+    const cut = (kind === "opener" ? text.indexOf("``") : text.lastIndexOf("``")) + 1;
+    const first = buildCodeSpanIndex(text.slice(0, cut));
+    const second = buildCodeSpanIndex(text.slice(cut), first.inlineState, first.fenceState);
+    const word = text.indexOf("word");
+
+    expect(word < cut ? first.isInside(word) : second.isInside(word - cut)).toBe(true);
+    expect(second.isInside(text.indexOf("after") - cut)).toBe(false);
+  });
 });
 
 describe("markdown-core code spans", () => {
   function expectCodeRegionSlices(text: string, expectedSlices: readonly string[]) {
-    const regions = findMarkdownCodeSpans(text);
+    const regions = findMarkdownCodeRegions(text).map(({ start, end }) => [start, end] as const);
     expect(regions).toHaveLength(expectedSlices.length);
     expect(regions.map(([start, end]) => text.slice(start, end))).toEqual(expectedSlices);
   }

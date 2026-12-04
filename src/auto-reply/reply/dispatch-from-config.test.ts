@@ -2,6 +2,7 @@ import "./dispatch-from-config.base.test-utils.js";
 import "./dispatch-from-config.routing.test-utils.js";
 import "./dispatch-from-config.media-ownership.test-utils.js";
 import "./dispatch-from-config.progress.test-utils.js";
+import "./dispatch-from-config.visibility.test-utils.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
 import { createTestRegistry } from "../../test-utils/channel-plugins.js";
@@ -16,7 +17,7 @@ import {
   describe0BeforeEach0,
   dispatchReplyFromConfig,
   setNoAbort,
-} from "./dispatch-from-config.test-harness.js";
+} from "./dispatch-from-config.test-support.js";
 import { getPreparedReplyDispatchRuntime } from "./prepared-reply-dispatch-context.js";
 import { buildTestCtx } from "./test-ctx.js";
 
@@ -39,7 +40,7 @@ describe("dispatchReplyFromConfig", () => {
       inboundPluginRegistry: preparedRegistry,
       pluginGeneration: {} as never,
     });
-    const preparedLookup = vi
+    using preparedLookup = vi
       .spyOn(preparedRuntimeModule, "loadPublishedGatewayReplyDispatchRuntime")
       .mockResolvedValueOnce(preparedRuntime)
       .mockResolvedValue(
@@ -57,27 +58,26 @@ describe("dispatchReplyFromConfig", () => {
         return { text: "hi" } satisfies ReplyPayload;
       },
     );
-    try {
-      await dispatchReplyFromConfig({
-        ctx: buildTestCtx({
-          SessionKey: "agent:main:main",
-          MessageSid: "prepared",
-        }),
-        cfg,
-        dispatcher: createDispatcher(),
-        replyResolver,
-      });
-      expect(preparedLookup).toHaveBeenCalledTimes(2);
-      expect(preparedLookup).toHaveBeenNthCalledWith(1, {
-        agentId: "main",
-        onRuntimeLease: expect.any(Function),
-      });
-      expect(preparedLookup).toHaveBeenNthCalledWith(2, { agentId: "main" });
-      expect(runtimePluginMocks.loadAgentRuntimePluginRegistryHandle).not.toHaveBeenCalled();
-      expect(receivedPreparedRuntime).toBe(preparedRuntime);
-      expect(replacementPreparedRuntime).not.toBe(preparedRuntime);
-    } finally {
-      preparedLookup.mockRestore();
-    }
+
+    await dispatchReplyFromConfig({
+      ctx: buildTestCtx({
+        SessionKey: "agent:main:main",
+        MessageSid: "prepared",
+      }),
+      cfg,
+      dispatcher: createDispatcher(),
+      replyResolver,
+    });
+    expect(preparedLookup).toHaveBeenCalledTimes(2);
+    expect(preparedLookup).toHaveBeenNthCalledWith(1, {
+      abortSignal: expect.any(AbortSignal),
+      agentId: "main",
+      demand: "interactive",
+      onRuntimeLease: expect.any(Function),
+    });
+    expect(preparedLookup).toHaveBeenNthCalledWith(2, { agentId: "main" });
+    expect(runtimePluginMocks.loadAgentRuntimePluginRegistryHandle).not.toHaveBeenCalled();
+    expect(receivedPreparedRuntime).toBe(preparedRuntime);
+    expect(replacementPreparedRuntime).not.toBe(preparedRuntime);
   });
 });

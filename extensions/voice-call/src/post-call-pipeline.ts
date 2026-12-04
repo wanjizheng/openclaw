@@ -129,6 +129,8 @@ async function runPostCallReport(
     if (call.transcript.length > 0 && current()) {
       const sessionId = crypto.randomUUID();
       const { provider, model } = resolveVoiceResponseModel({
+        cfg,
+        agentId,
         voiceConfig: deps.config,
         agentRuntime,
       });

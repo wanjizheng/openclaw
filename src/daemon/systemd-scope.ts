@@ -1,4 +1,3 @@
-/** Installed systemd scope discovery and dueling-manager diagnostics. */
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -17,7 +16,8 @@ import {
 import { hasErrnoCode } from "../infra/errno.js";
 import { resolveRequiredHomeDir } from "../infra/home-dir.js";
 import { parseTcpPortFromArgs } from "../infra/tcp-port.js";
-import { GATEWAY_SERVICE_KIND, isGatewayServiceEnv } from "./constants.js";
+import { hasCommandProcessCleanupError } from "../process/exec-result.js";
+import { GATEWAY_SERVICE_KIND, isGatewayServiceEnv, NODE_SERVICE_KIND } from "./constants.js";
 import { resolveDaemonHomeDir } from "./paths.js";
 import { isBunRuntime, isNodeRuntime } from "./runtime-binary.js";
 import {
@@ -25,7 +25,12 @@ import {
   runServiceInspectionGuard,
   withServiceInspectionBudget,
 } from "./service-inspection-budget.js";
-import { findServiceOwnershipRefusal, ServiceInspectionError } from "./service-inspection-error.js";
+import {
+  findServiceOwnershipRefusal,
+  findSystemdServiceAccountMismatch,
+  SystemdInspectionTimeout,
+  type SystemdServiceAccountMismatch,
+} from "./service-inspection-error.js";
 import { resolveServiceEntrypointIndex, summarizeGatewayServiceLayout } from "./service-layout.js";
 import type {
   GatewayServiceCommandConfig,
@@ -46,11 +51,15 @@ import {
   DEFAULT_SYSTEMD_SYSTEM_UNIT_DIRS,
   resolveSystemdUnitLoadPaths,
 } from "./systemd-unit-load-paths.js";
+import { parseSystemdInlineEnvironment } from "./systemd-unit.js";
 
 type SystemdDiscoveryOptions = Pick<
   GatewayServiceReadOptions,
   "requireLoaded" | "loadForInspection" | "timeoutMs"
->;
+> & {
+  /** Custom units skipped because they run as another account; discovery still skips them. */
+  onAccountMismatch?: (mismatch: SystemdServiceAccountMismatch) => void;
+};
 
 /** Proves service absence without interpreting failed manager commands as absence. */
 export async function isSystemdServiceAbsent(
@@ -200,25 +209,6 @@ export function resolveSystemdTemplateInstanceName(
   return `${template}@${instance}.service`;
 }
 
-async function findSystemSystemdUnitPath(
-  env: GatewayServiceEnv,
-): Promise<{ unitName: string; unitPath: string } | null> {
-  const candidates = systemdInstalledNameProbes(resolveInstalledSystemdServiceNameCandidates(env));
-  for (const name of candidates) {
-    const serviceFile = `${name}.service`;
-    for (const dir of DEFAULT_SYSTEMD_SYSTEM_UNIT_DIRS) {
-      const candidate = path.posix.join(dir, serviceFile);
-      try {
-        await fs.access(candidate);
-        return { unitName: serviceFile, unitPath: candidate };
-      } catch {
-        continue;
-      }
-    }
-  }
-  return null;
-}
-
 export async function assertNoSystemGatewayOwnership(
   env: GatewayServiceEnv,
   timeoutMs?: number,
@@ -248,7 +238,12 @@ export async function admitUserUnitActivationPastUnverifiableOwnership(
   const capability = await readSystemdDefinitionMutationCapability(env, {
     requireLoaded: true,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-  }).catch(() => undefined);
+  }).catch((inspectionError: unknown) => {
+    if (hasCommandProcessCleanupError(inspectionError)) {
+      throw inspectionError;
+    }
+    return undefined;
+  });
   if (capability?.kind !== "writable") {
     throw error;
   }
@@ -271,14 +266,19 @@ async function readSystemdGatewayCommand(
   options?: SystemdDiscoveryOptions,
 ): Promise<(GatewayServiceCommandConfig & { environment: GatewayServiceEnv }) | null> {
   let command: GatewayServiceCommandConfig | null;
+  const { onAccountMismatch, ...readOptions } = options ?? {};
   try {
     command = await readSystemdServiceExecStart(env, {
-      ...options,
+      ...readOptions,
       systemdReadTarget: target,
       requireEffective: true,
     });
   } catch (error) {
     if (findServiceOwnershipRefusal(error)?.reason === "systemd-account-refused") {
+      const mismatch = findSystemdServiceAccountMismatch(error);
+      if (mismatch) {
+        onAccountMismatch?.(mismatch);
+      }
       return null;
     }
     throw error;
@@ -396,7 +396,7 @@ async function systemdUnitsShareInstallation(
   const assertCurrent = () => {
     runServiceInspectionGuard(assertInspectionCurrent);
     if (deadline !== undefined && now() >= deadline) {
-      throw new ServiceInspectionError("systemd-inspection-deadline-exceeded");
+      throw new SystemdInspectionTimeout("user/system installation comparison");
     }
   };
   assertCurrent();
@@ -407,7 +407,9 @@ async function systemdUnitsShareInstallation(
     assertCurrent();
     const remaining = deadline === undefined ? undefined : deadline - now();
     if (remaining !== undefined && remaining <= 0) {
-      throw new ServiceInspectionError("systemd-inspection-deadline-exceeded");
+      throw new SystemdInspectionTimeout(
+        `installation comparison for ${target.scope} ${target.unitName}`,
+      );
     }
     // Duplicate proof cannot transfer one manager's LoadUnit grant to its peer.
     const command = await readSystemdGatewayCommand(env, target, {
@@ -452,12 +454,7 @@ async function findMarkerOwnedSystemSystemdUnit(
   const custom = new Map<string, SystemdServiceReadTarget>();
 
   const { findSystemGatewayServices } = await import("./inspect.js");
-  let services: Awaited<ReturnType<typeof findSystemGatewayServices>>;
-  try {
-    services = await findSystemGatewayServices();
-  } catch {
-    return null;
-  }
+  const services = await findSystemGatewayServices();
   for (const svc of services) {
     if (
       svc.platform !== "linux" ||
@@ -492,7 +489,9 @@ async function findMarkerOwnedSystemSystemdUnit(
   for (const target of custom.values()) {
     const remaining = deadline === undefined ? undefined : deadline - now();
     if (remaining !== undefined && remaining <= 0) {
-      throw new ServiceInspectionError("systemd-inspection-deadline-exceeded");
+      throw new SystemdInspectionTimeout(
+        `custom unit discovery for ${target.scope} ${target.unitName}`,
+      );
     }
     const command = await readSystemdGatewayCommand(env, target, {
       ...options,
@@ -516,36 +515,48 @@ async function findMarkerOwnedSystemSystemdUnit(
   return found;
 }
 
-async function findUserSystemdGatewayScope(
+async function findSystemdGatewayScope(
   env: GatewayServiceEnv,
+  scope: "user" | "system",
+  options?: SystemdDiscoveryOptions,
+  discoverCustom = true,
 ): Promise<SystemdServiceReadTarget | null> {
   const candidates = resolveInstalledSystemdServiceNameCandidates(env);
-  for (const name of candidates) {
-    try {
-      const userPath = resolveSystemdUnitPathForName(env, name);
-      await fs.access(userPath);
-      return { scope: "user", unitName: `${name}.service`, unitPath: userPath };
-    } catch {
-      continue;
+  const names = scope === "system" ? systemdInstalledNameProbes(candidates) : candidates;
+  const directories = scope === "system" ? DEFAULT_SYSTEMD_SYSTEM_UNIT_DIRS : [undefined];
+  for (const name of names) {
+    const unitName = `${name}.service`;
+    for (const dir of directories) {
+      const unitPath =
+        dir === undefined
+          ? resolveSystemdUnitPathForName(env, name)
+          : path.posix.join(dir, unitName);
+      try {
+        await fs.access(unitPath);
+      } catch (error) {
+        if (!hasErrnoCode(error, "ENOENT")) {
+          throw error;
+        }
+        continue;
+      }
+      // A legacy Gateway for profile node-<x> shares its name with profile <x>'s node.
+      if (
+        !env.OPENCLAW_SYSTEMD_UNIT?.trim() &&
+        name.startsWith("openclaw-node-") &&
+        parseSystemdInlineEnvironment(
+          await fs.readFile(unitPath, "utf8"),
+        ).OPENCLAW_SERVICE_KIND?.trim() === NODE_SERVICE_KIND
+      ) {
+        continue;
+      }
+      return {
+        scope,
+        unitName: scope === "system" ? resolveSystemdTemplateInstanceName(unitName, env) : unitName,
+        unitPath,
+      };
     }
   }
-  return null;
-}
-
-async function findSystemSystemdGatewayScope(
-  env: GatewayServiceEnv,
-  options: SystemdDiscoveryOptions | undefined,
-  discoverCustom: boolean,
-): Promise<SystemdServiceReadTarget | null> {
-  const systemUnit = await findSystemSystemdUnitPath(env);
-  if (systemUnit) {
-    return {
-      scope: "system",
-      unitName: resolveSystemdTemplateInstanceName(systemUnit.unitName, env),
-      unitPath: systemUnit.unitPath,
-    };
-  }
-  if (env.OPENCLAW_SERVICE_KIND?.trim() === "node") {
+  if (scope === "user" || env.OPENCLAW_SERVICE_KIND?.trim() === "node") {
     return null;
   }
   // System-scope installs may use a non-canonical unit name for the default
@@ -565,9 +576,9 @@ export async function findSystemdGatewayInstallation(
         options?.timeoutMs && options.timeoutMs > 0
           ? inspectionBudget.now() + options.timeoutMs
           : undefined;
-      const user = await findUserSystemdGatewayScope(env);
+      const user = await findSystemdGatewayScope(env, "user");
       // With a user unit present, only this profile's known system aliases compete.
-      const system = await findSystemSystemdGatewayScope(env, options, !user);
+      const system = await findSystemdGatewayScope(env, "system", options, !user);
       if (user) {
         if (system && (await systemdUnitsShareInstallation(env, user, system, options, deadline))) {
           return { kind: "dueling", user, system };
@@ -588,11 +599,11 @@ export async function findInstalledSystemdGatewayScope(
   options?: SystemdDiscoveryOptions,
 ): Promise<SystemdServiceReadTarget | null> {
   return await withServiceInspectionBudget<Promise<SystemdServiceReadTarget | null>>(async () => {
-    const user = await findUserSystemdGatewayScope(env);
+    const user = await findSystemdGatewayScope(env, "user");
     if (user) {
       return user;
     }
-    return await findSystemSystemdGatewayScope(env, options, true);
+    return await findSystemdGatewayScope(env, "system", options, true);
   });
 }
 

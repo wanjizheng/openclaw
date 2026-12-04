@@ -18,14 +18,19 @@ available: an explicit `agents.defaults.mediaModels.music` config, or an
 auth-configured provider (a set API key, for example).
 </Note>
 
+A key in `models.providers.<provider>.apiKey` also makes the tool available,
+including an env-backed SecretRef. Inline keys in an auth or billing cooldown
+remain unavailable.
+
 For session-backed agent runs, `music_generate` starts as a background task,
 tracks progress in its media runtime, then wakes the agent when the track is
 ready so it can tell the user and attach the finished audio. The completion
 agent follows the session's visible-reply contract: automatic final reply
 when configured, or `message(action="send")` when the session requires the
 message tool. If the requester session is inactive or its wake fails and
-generated audio is still missing from the reply, OpenClaw sends an
-idempotent direct fallback with just the missing audio.
+generated audio is still missing from the reply, OpenClaw sends a
+direct fallback with just the missing audio. Retries do not post the same audio
+again.
 
 ## Quick start
 
@@ -125,8 +130,9 @@ fal also exposes `fal-ai/ace-step/prompt-to-audio` (wav, no lyrics, no
 instrumental toggle) and `fal-ai/stable-audio-25/text-to-audio` (wav,
 prompt-only) alongside its default MiniMax-backed model. Google's default
 `lyria-3-clip-preview` outputs mp3 only; `lyria-3-pro-preview` also supports
-wav. MiniMax also exposes `music-2.6-free`, `music-cover`, and
-`music-cover-free`. OpenRouter also exposes `google/lyria-3-clip-preview`.
+wav. MiniMax also exposes `music-2.6-free`, `music-3.0`, `music-3.0-free`,
+`music-cover`, and `music-cover-free`. OpenRouter also exposes
+`google/lyria-3-clip-preview`.
 
 ### Capability matrix
 
@@ -290,7 +296,8 @@ OpenClaw does not append auto-detected providers.
     Uses the batch `music_generation` endpoint. Supports prompt, optional
     lyrics, instrumental mode, and mp3 output through either `minimax`
     API-key auth or `minimax-portal` OAuth. Also exposes `music-2.6-free`,
-    `music-cover`, and `music-cover-free` models.
+    `music-3.0`, `music-3.0-free`, `music-cover`, and `music-cover-free`
+    models.
   </Accordion>
   <Accordion title="OpenRouter">
     Uses OpenRouter chat completions audio output with streaming enabled. The
@@ -340,7 +347,7 @@ Legacy flat fields such as `maxInputImages`, `supportsLyrics`, and
 `supportsFormat` are **not** enough to advertise edit support. Providers
 should declare `generate` and `edit` explicitly so live tests, contract
 tests, and the shared `music_generate` tool can validate mode support
-deterministically.
+from those declarations.
 
 ## Live tests
 

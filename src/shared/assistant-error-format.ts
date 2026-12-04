@@ -1,6 +1,8 @@
+import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
 import { asOptionalRecord, readStringField } from "@openclaw/normalization-core/record-coerce";
-import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { inspectTlsCertificateError } from "../infra/tls-certificate-errors.js";
 import { extractHttpResponseBody } from "./http-error-response.js";
 const ERROR_PAYLOAD_PREFIX_RE =
   /^(?:error|(?:[a-z][\w-]*\s+)?api\s*error|apierror|openai\s*error|anthropic\s*error|gateway\s*error|codex\s*error)(?:\s+\d{3})?[:\s-]+/i;
@@ -33,18 +35,51 @@ const GENERIC_PROVIDER_INTERNAL_ERROR_USER_MESSAGE =
 
 export const MALFORMED_STREAMING_FRAGMENT_ERROR_MESSAGE =
   "OpenClaw transport error: malformed_streaming_fragment";
+export const POSSIBLE_TOOL_SIDE_EFFECTS_NOTE =
+  "Note: some tool actions may have already been executed — please verify before retrying.";
+export const CONTEXT_OVERFLOW_ERROR_MESSAGE =
+  "Context overflow: prompt too large for the model. Try /reset (or /new) to start a fresh session, or use a larger-context model.";
 const MALFORMED_STREAMING_FRAGMENT_USER_MESSAGE =
   "LLM streaming response contained a malformed fragment. Please try again.";
 
 type ErrorPayload = Record<string, unknown>;
 
-type ApiErrorInfo = {
-  httpCode?: string;
-  type?: string;
-  code?: string;
-  message?: string;
-  requestId?: string;
-};
+const PROVIDER_PRECAUTION_NOTICE =
+  "Chat stopped as a precaution. Review the findings in chat before continuing.";
+// Older transcripts retain only the error code, so this copy is a live producer too.
+const PROVIDER_LEGACY_MISALIGNMENT_NOTICE =
+  "The provider stopped this request as a safety precaution (misalignment).";
+const PROVIDER_REFUSAL_NOTICE_RE =
+  /^The provider refused this request(?: \(category: [a-zA-Z0-9_-]{1,64}\))?\. Revise the request and try again\.$/u;
+
+/** Recognize canonical display copy, not refusal or retry authority. */
+export function isProviderRefusalNoticeText(text: string): boolean {
+  const suffix = ` ${POSSIBLE_TOOL_SIDE_EFFECTS_NOTE}`;
+  const notice = text.endsWith(suffix) ? text.slice(0, -suffix.length) : text;
+  return (
+    notice === PROVIDER_PRECAUTION_NOTICE ||
+    notice === PROVIDER_LEGACY_MISALIGNMENT_NOTICE ||
+    PROVIDER_REFUSAL_NOTICE_RE.test(notice)
+  );
+}
+
+/** Public lifecycle projections must not replace a sender-facing title with its private diagnostic. */
+export function resolvePublicLifecycleErrorNotice(
+  data:
+    | {
+        errorNotice?: unknown;
+        summaryAsTitle?: unknown;
+        providerAuthoredErrorNotice?: unknown;
+      }
+    | undefined,
+): { text: string; source: "provider" | "host" } | undefined {
+  return data?.summaryAsTitle === true && typeof data.errorNotice === "string" && data.errorNotice
+    ? {
+        text: data.errorNotice,
+        source: data.providerAuthoredErrorNotice === true ? "provider" : "host",
+      }
+    : undefined;
+}
 
 export function formatProviderRefusalText(message: {
   diagnostics?: unknown;
@@ -58,14 +93,14 @@ export function formatProviderRefusalText(message: {
   if (!refusal) {
     // Older transcripts retain the code but have no review findings or continuation state.
     return message.errorCode === "misalignment_policy_violation"
-      ? "The provider stopped this request as a safety precaution (misalignment)."
+      ? PROVIDER_LEGACY_MISALIGNMENT_NOTICE
       : undefined;
   }
   const category = asOptionalRecord(asOptionalRecord(refusal)?.details)?.category;
   const safeCategory =
     typeof category === "string" && /^[a-z0-9_-]{1,64}$/i.test(category) ? category : undefined;
   if (safeCategory === "misalignment") {
-    return "Chat stopped as a precaution. Review the findings in chat before continuing.";
+    return PROVIDER_PRECAUTION_NOTICE;
   }
   return `The provider refused this request${safeCategory ? ` (category: ${safeCategory})` : ""}. Revise the request and try again.`;
 }
@@ -84,15 +119,12 @@ function isErrorPayloadObject(payload: unknown): payload is ErrorPayload {
   const error = asOptionalRecord(record.error);
   return (
     [error?.message, error?.type, error?.code].some((value) => typeof value === "string") ||
-    (typeof record.error === "string" && typeof record.message === "string")
+    typeof record.error === "string"
   );
 }
 
 export function parseApiErrorPayload(raw?: string): ErrorPayload | null {
-  if (!raw) {
-    return null;
-  }
-  const trimmed = raw.trim();
+  const trimmed = normalizeOptionalString(raw);
   if (!trimmed) {
     return null;
   }
@@ -143,10 +175,6 @@ export function extractErrorHttpStatus(raw: string): { code: number; rest: strin
 
 export function isCloudflareOrHtmlErrorPage(raw: string): boolean {
   const trimmed = raw.trim();
-  if (!trimmed) {
-    return false;
-  }
-
   if (
     HTML_ERROR_PREFIX_RE.test(trimmed) &&
     HTML_CLOSE_RE.test(trimmed) &&
@@ -171,20 +199,40 @@ export function isCloudflareOrHtmlErrorPage(raw: string): boolean {
 
 export function isGenericProviderInternalError(raw: string): boolean {
   const trimmed = raw.trim();
-  if (!trimmed) {
-    return false;
-  }
   return (
     GENERIC_PROVIDER_INTERNAL_ERROR_RE.test(trimmed) &&
     (/help\.openai\.com/i.test(trimmed) || SUPPORT_REQUEST_ID_RE.test(trimmed))
   );
 }
 
-export function parseApiErrorInfo(raw?: string): ApiErrorInfo | null {
+/** Reads a direct bad-request envelope only, not proxy attempts or diagnostic details. */
+export function readPrimaryApiErrorCode(raw?: string): string | undefined {
   if (!raw) {
-    return null;
+    return undefined;
   }
-  const trimmed = raw.trim();
+  const response = extractErrorHttpStatus(raw);
+  if (response && response.code !== 400) {
+    return undefined;
+  }
+  const candidate = response?.rest ?? raw.trim();
+  // The transport may append this presentation suffix after projecting the body.
+  const body = candidate.replace(
+    /; Retry-After: (?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|Infinity) seconds$/i,
+    "",
+  );
+  if (!body.startsWith("{") || !body.endsWith("}")) {
+    return undefined;
+  }
+  const code = asOptionalRecord(safeParseJsonRecord(body)?.error)?.code;
+  return typeof code === "number" && Number.isSafeInteger(code)
+    ? String(code)
+    : typeof code === "string"
+      ? code
+      : undefined;
+}
+
+export function parseApiErrorInfo(raw?: string) {
+  const trimmed = normalizeOptionalString(raw);
   if (!trimmed) {
     return null;
   }
@@ -221,13 +269,18 @@ export function parseApiErrorInfo(raw?: string): ApiErrorInfo | null {
     ? errorCode !== undefined && !errorType
       ? errorCode
       : errorType
-    : readStringField(payload, "error");
+    : typeof payload.message === "string"
+      ? readStringField(payload, "error")
+      : undefined;
   const code = errorCode ?? readStringField(payload, "code");
   return {
     httpCode,
     type: type ?? readStringField(payload, "type"),
     ...(code === undefined ? {} : { code }),
-    message: readStringField(error, "message") ?? readStringField(payload, "message"),
+    message:
+      readStringField(error, "message") ??
+      readStringField(payload, "message") ??
+      readStringField(payload, "error"),
     requestId: readStringField(payload, "request_id") ?? readStringField(payload, "requestId"),
   };
 }
@@ -247,7 +300,7 @@ export function formatRawAssistantErrorForUi(raw?: string): string {
   }
 
   if (isCloudflareOrHtmlErrorPage(trimmed)) {
-    return "Couldn't reach the AI service. Try again in a moment. If it continues, open Settings → Logs in the Control UI or run `openclaw logs --follow`.";
+    return "Couldn't reach the AI service. Try again in a moment. If it continues, open Settings → Logs in the OpenClaw app or run `openclaw logs --follow`.";
   }
 
   const httpMatch = extractHttpStatusMatch(trimmed.match(HTTP_STATUS_PREFIX_RE));
@@ -268,46 +321,40 @@ export function formatRawAssistantErrorForUi(raw?: string): string {
 }
 
 const CONNECTION_FAILED_MESSAGE =
-  "Couldn't connect to the AI service. Check your connection, then try again. For details, open Settings → Logs in the Control UI or run `openclaw logs --follow`.";
+  "Couldn't connect to the AI service. Check your connection, then try again. For details, open Settings → Logs in the OpenClaw app or run `openclaw logs --follow`.";
 const TRANSPORT_ERRORS = [
   {
     code: /\beconnrefused\b/i,
-    phrases: ["connection refused", "actively refused"],
+    phrases: /connection refused|actively refused/i,
     message: CONNECTION_FAILED_MESSAGE,
   },
   {
     code: /\beconnreset\b|\beconnaborted\b|\benetreset\b|\bepipe\b/i,
-    phrases: ["socket hang up", "connection reset", "connection aborted"],
+    phrases: /socket hang up|connection reset|connection aborted/i,
     message:
-      "Lost the connection to the AI service. Check the conversation before trying again. For details, open Settings → Logs in the Control UI or run `openclaw logs --follow`.",
+      "Lost the connection to the AI service. Check the conversation before trying again. For details, open Settings → Logs in the OpenClaw app or run `openclaw logs --follow`.",
   },
   {
     code: /\benotfound\b|\beai_again\b|\benetunreach\b|\behostunreach\b|\behostdown\b/i,
-    phrases: [
-      "getaddrinfo",
-      "no such host",
-      "dns",
-      "network is unreachable",
-      "host is unreachable",
-      "fetch failed",
-      "connection error",
-      "network request failed",
-    ],
+    phrases:
+      /getaddrinfo|no such host|\bdns\b|network is unreachable|host is unreachable|fetch failed|connection error|network request failed/i,
     message: CONNECTION_FAILED_MESSAGE,
   },
 ];
 
 export function isKnownTransportErrorCode(value: string): boolean {
-  return TRANSPORT_ERRORS.some(({ code }) => code?.exec(value)?.[0] === value);
+  return (
+    TRANSPORT_ERRORS.some(({ code }) => code.exec(value)?.[0] === value) ||
+    inspectTlsCertificateError({ code: value })?.code === value
+  );
 }
 
 export function formatTransportErrorCopy(raw: string): string | undefined {
   if (!raw || isCloudflareOrHtmlErrorPage(raw)) {
     return undefined;
   }
-  const lower = normalizeLowercaseStringOrEmpty(raw);
   for (const { code, phrases, message } of TRANSPORT_ERRORS) {
-    if (code?.test(raw) || phrases.some((phrase) => lower.includes(phrase))) {
+    if (code.test(raw) || phrases.test(raw)) {
       return message;
     }
   }

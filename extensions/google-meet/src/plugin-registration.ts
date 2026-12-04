@@ -10,12 +10,8 @@ import {
   normalizeOptionalString,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { GoogleMeetBrowserManualActionError } from "./browser-manual-action-error.js";
-import {
-  resolveGoogleMeetGatewayOperationTimeoutMs,
-  type GoogleMeetConfig,
-  type GoogleMeetMode,
-  type GoogleMeetTransport,
-} from "./config.js";
+import { resolveGoogleMeetGatewayOperationTimeoutMs, type GoogleMeetConfig } from "./config.js";
+import { normalizeMode, normalizeTransport } from "./join-options.js";
 import type { GoogleMeetRuntime } from "./runtime.js";
 import { GOOGLE_MEET_NODE_COMMAND } from "./transports/google-meet-platform-constants.js";
 
@@ -26,7 +22,6 @@ export const loadGoogleMeetCliModule = createLazyRuntimeModule(() => import("./c
 export const loadGoogleMeetCreateModule = createLazyRuntimeModule(() => import("./create.js"));
 export const loadGoogleMeetNodeHostModule = createLazyRuntimeModule(() => import("./node-host.js"));
 
-const loadGoogleMeetRuntimeModule = createLazyRuntimeModule(() => import("./runtime.js"));
 const loadGoogleMeetNodeInvokePolicyModule = createLazyRuntimeModule(
   () => import("./node-invoke-policy.js"),
 );
@@ -34,28 +29,9 @@ const loadGoogleMeetGatewayRuntimeModule = createLazyRuntimeModule(
   () => import("openclaw/plugin-sdk/gateway-runtime"),
 );
 
-type CallGatewayFromCli = typeof import("openclaw/plugin-sdk/gateway-runtime").callGatewayFromCli;
 type GoogleMeetGatewayErrorCode = NonNullable<
   Parameters<GatewayRequestHandlerOptions["respond"]>[2]
 >["code"];
-
-type LoadGoogleMeetNodeInvokePolicy = (
-  config: GoogleMeetConfig,
-) => Promise<OpenClawPluginNodeInvokePolicy>;
-
-const loadGoogleMeetNodeInvokePolicy: LoadGoogleMeetNodeInvokePolicy = async (config) =>
-  (await loadGoogleMeetNodeInvokePolicyModule()).createGoogleMeetChromeNodeInvokePolicy(config);
-
-export function normalizeTransport(value: unknown): GoogleMeetTransport | undefined {
-  return value === "chrome" || value === "chrome-node" || value === "twilio" ? value : undefined;
-}
-
-export function normalizeMode(value: unknown): GoogleMeetMode | undefined {
-  if (value === "realtime") {
-    return "agent";
-  }
-  return value === "agent" || value === "bidi" || value === "transcribe" ? value : undefined;
-}
 
 export function resolveMeetingInput(config: GoogleMeetConfig, value: unknown): string {
   const meeting = normalizeOptionalString(value) ?? config.defaults.meeting;
@@ -69,29 +45,14 @@ export function shouldJoinCreatedMeet(raw: Record<string, unknown>): boolean {
   return raw.join !== false && raw.join !== "false";
 }
 
-const googleMeetToolDeps: {
-  callGatewayFromCli?: CallGatewayFromCli;
-  platform: () => NodeJS.Platform;
-} = {
-  platform: () => process.platform,
-};
-
-type GoogleMeetGatewayToolAction =
-  | "join"
-  | "create"
-  | "status"
-  | "transcript"
-  | "participation_context"
-  | "participate"
-  | "recover_current_tab"
-  | "setup_status"
-  | "leave"
-  | "end_active_conference"
-  | "speak"
-  | "test_speech"
-  | "test_listen";
-
-const googleMeetGatewayMethods: Partial<Record<GoogleMeetGatewayToolAction, string>> = {
+const googleMeetGatewayMethods = {
+  join: "googlemeet.join",
+  create: "googlemeet.create",
+  status: "googlemeet.status",
+  transcript: "googlemeet.transcript",
+  participate: "googlemeet.participate",
+  leave: "googlemeet.leave",
+  speak: "googlemeet.speak",
   participation_context: "googlemeet.participationContext",
   recover_current_tab: "googlemeet.recoverCurrentTab",
   setup_status: "googlemeet.setup",
@@ -144,7 +105,7 @@ export function assertGoogleMeetAgentToolActionSupported(params: {
   config: GoogleMeetConfig;
   raw: Record<string, unknown>;
 }): void {
-  const platform = googleMeetToolDeps.platform();
+  const platform = process.platform;
   if (platform === "darwin" || platform === "linux") {
     return;
   }
@@ -171,11 +132,11 @@ export function assertGoogleMeetAgentToolActionSupported(params: {
 
 export async function callGoogleMeetGatewayFromTool(params: {
   config: GoogleMeetConfig;
-  action: GoogleMeetGatewayToolAction;
+  action: keyof typeof googleMeetGatewayMethods;
   raw: Record<string, unknown>;
   runtime?: OpenClawPluginApi["runtime"];
 }): Promise<unknown> {
-  const method = googleMeetGatewayMethods[params.action] ?? `googlemeet.${params.action}`;
+  const method = googleMeetGatewayMethods[params.action];
   try {
     if (params.runtime) {
       return await params.runtime.gateway.request(method, params.raw, {
@@ -185,9 +146,7 @@ export async function callGoogleMeetGatewayFromTool(params: {
     }
     // Standalone agent workers connect as this bundled plugin, not as the
     // model session; its Gateway methods remain the only exposed actions.
-    const callGatewayFromCli =
-      googleMeetToolDeps.callGatewayFromCli ??
-      (await loadGoogleMeetGatewayRuntimeModule()).callGatewayFromCli;
+    const { callGatewayFromCli } = await loadGoogleMeetGatewayRuntimeModule();
     return await callGatewayFromCli(
       method,
       {
@@ -218,48 +177,21 @@ export function keepTrustedToolAgentId(
   return agentId ? { ...rest, agentId } : rest;
 }
 
-export function createGoogleMeetRuntimeAccessor(params: {
+export async function createGoogleMeetRuntime(params: {
   api: OpenClawPluginApi;
   config: GoogleMeetConfig;
-}): () => Promise<GoogleMeetRuntime> {
-  let transcriptsEnabled = params.api.config.transcripts?.enabled !== false;
-  let runtime: GoogleMeetRuntime | undefined;
-  let runtimePromise: Promise<GoogleMeetRuntime> | undefined;
-  params.api.registerService({
-    id: "google-meet-transcripts",
-    reload: { configPrefixes: ["transcripts.enabled"] },
-    start: ({ config }) => {
-      transcriptsEnabled = config.transcripts?.enabled !== false;
-      return runtime?.reconcileTranscriptPolicy(transcriptsEnabled);
-    },
-    stop: () => {
-      transcriptsEnabled = false;
-      return runtime?.reconcileTranscriptPolicy(false);
-    },
+}): Promise<GoogleMeetRuntime> {
+  const { GoogleMeetRuntime } = await import("./runtime.js");
+  return new GoogleMeetRuntime({
+    config: params.config,
+    fullConfig: params.api.config,
+    runtime: params.api.runtime,
+    logger: params.api.logger,
   });
-  return async () => {
-    if (!params.config.enabled) {
-      throw new Error("Google Meet plugin disabled in plugin config");
-    }
-    runtimePromise ??= loadGoogleMeetRuntimeModule().then(
-      async ({ GoogleMeetRuntime: Runtime }) => {
-        runtime = new Runtime({
-          config: params.config,
-          fullConfig: params.api.config,
-          runtime: params.api.runtime,
-          logger: params.api.logger,
-        });
-        await runtime.reconcileTranscriptPolicy(transcriptsEnabled);
-        return runtime;
-      },
-    );
-    return await runtimePromise;
-  };
 }
 
 export function createLazyGoogleMeetNodeInvokePolicy(
   config: GoogleMeetConfig,
-  loadPolicy: LoadGoogleMeetNodeInvokePolicy = loadGoogleMeetNodeInvokePolicy,
 ): OpenClawPluginNodeInvokePolicy {
   let policyPromise: Promise<OpenClawPluginNodeInvokePolicy> | undefined;
   return {
@@ -268,7 +200,9 @@ export function createLazyGoogleMeetNodeInvokePolicy(
     async handle(ctx) {
       let policy: OpenClawPluginNodeInvokePolicy;
       try {
-        policyPromise ??= loadPolicy(config);
+        policyPromise ??= loadGoogleMeetNodeInvokePolicyModule().then((module) =>
+          module.createGoogleMeetChromeNodeInvokePolicy(config),
+        );
         policy = await policyPromise;
       } catch (error) {
         return {
@@ -297,16 +231,7 @@ export function sendGoogleMeetGatewayError(
   const payload = formatGoogleMeetGatewayError(err);
   respond(false, payload, {
     code,
-    message: typeof payload.error === "string" ? payload.error : "Google Meet request failed",
+    message: payload.error,
     details: payload,
   });
 }
-
-export const testing = {
-  setCallGatewayFromCliForTests(next?: CallGatewayFromCli): void {
-    googleMeetToolDeps.callGatewayFromCli = next;
-  },
-  setPlatformForTests(next?: () => NodeJS.Platform): void {
-    googleMeetToolDeps.platform = next ?? (() => process.platform);
-  },
-};

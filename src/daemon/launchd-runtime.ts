@@ -1,19 +1,21 @@
-/** launchctl state parsing, inspection, and bootstrap primitives. */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import {
-  parseStrictInteger,
-  parseStrictPositiveInteger,
-} from "@openclaw/normalization-core/number-coercion";
-import { isStringRecord } from "@openclaw/normalization-core/record-coerce";
+import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
+import { isStringArray, isStringRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import { throwCollectedErrors } from "../infra/error-graph-internal.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { parseTcpPort, parseTcpPortFromArgs } from "../infra/tcp-port.js";
-import { hasCommandProcessCleanupError } from "../process/exec-result.js";
+import {
+  hasCommandProcessCleanupError,
+  ignoreNonCleanupCommandError,
+} from "../process/exec-result.js";
 import { sleep } from "../utils.js";
 import { GATEWAY_SERVICE_KIND } from "./constants.js";
 import { resolveGatewayServiceProbeHosts } from "./gateway-service-probe-hosts.js";
+import { parseLaunchctlJob, type LaunchctlPrintInfo } from "./launchctl-job.js";
 import {
   execLaunchctl,
   formatLaunchctlResultDetail,
@@ -42,9 +44,11 @@ import {
   ServiceInspectionError,
   type ServiceInspectionReason,
 } from "./service-inspection-error.js";
+import { resolveServiceManagerEnv } from "./service-process-env.js";
 import type { GatewayServiceRuntime } from "./service-runtime.js";
 import type {
   GatewayServiceCommandConfig,
+  GatewayServiceControlArgs,
   GatewayServiceEnv,
   GatewayServiceEnvArgs,
   GatewayServiceReadOptions,
@@ -63,51 +67,101 @@ export type LoadedLaunchAgentState = GatewayServiceState & {
   };
 };
 
-/** Parse only the selected job's root fields; nested jobs and environments are not its identity. */
-export function parseLaunchctlJob(output: string, serviceTarget: string) {
-  if (!output.startsWith(`${serviceTarget} = {\n`)) {
-    throw new Error(`Cannot parse launchd job ${serviceTarget}`);
-  }
-  const fields = new Map<string, string>();
-  for (const [, name, value] of output.matchAll(/^\t([^\t\n=]+) = (.+)$/gm)) {
-    if (fields.has(name!)) {
-      throw new Error(`Duplicate launchd job field ${name}`);
+function parseLoadedLaunchAgentEnvironment(block: string): Record<string, string> {
+  const environment = new Map<string, string>();
+  // launchctl prints values verbatim, then writes one newline before the next entry or brace.
+  for (const entry of block.split(/(?=^\t\t\S+ => )/m).filter(Boolean)) {
+    const match = /^\t\t([A-Za-z_][A-Za-z0-9_]*) => (.*)\n$/s.exec(entry);
+    if (!match || environment.has(match[1]!)) {
+      throw new Error("Loaded LaunchAgent environment is unavailable.");
     }
-    fields.set(name!, value!);
+    environment.set(match[1]!, match[2]!);
   }
-  const block = (name: string) =>
-    output.match(new RegExp(`^\\t${name} = \\{\\n([\\s\\S]*?)^\\t\\}`, "m"))?.[1];
-  const runtime: LaunchctlPrintInfo = {};
-  const state = fields.get("state")?.trim();
-  if (state) {
-    runtime.state = state;
+  return Object.fromEntries(environment);
+}
+
+function withLaunchAgentEnvironmentMetadata(
+  environment: Record<string, string>,
+  loaded: Readonly<Record<string, string>>,
+  label: string,
+): Record<string, string> {
+  const expected = { ...environment };
+  // launchd-current-service recognizes this native label marker. It is not a user override.
+  if (!Object.hasOwn(environment, "XPC_SERVICE_NAME") && loaded.XPC_SERVICE_NAME === label) {
+    expected.XPC_SERVICE_NAME = label;
   }
-  const pid = parseStrictPositiveInteger(fields.get("pid"));
-  if (pid !== undefined) {
-    runtime.pid = pid;
+  // launchd adds logging metadata even when the plist declares no environment.
+  if (!Object.hasOwn(environment, "OSLogRateLimit") && loaded.OSLogRateLimit !== undefined) {
+    expected.OSLogRateLimit = loaded.OSLogRateLimit;
   }
-  const status = parseStrictInteger(fields.get("last exit status"));
-  if (status !== undefined) {
-    runtime.lastExitStatus = status;
+  return expected;
+}
+
+function launchAgentPrintMatchesEnvironment(
+  block: string,
+  environment: Record<string, string>,
+  label: string,
+): boolean {
+  const observed = parseLoadedLaunchAgentEnvironment(block);
+  const expected = withLaunchAgentEnvironmentMetadata(environment, observed, label);
+  const remaining = new Set(Object.keys(environment));
+  let offset = 0;
+  // launchctl prints values verbatim. Consume each staged entry whole so a line
+  // inside its value cannot introduce another variable at the comparison boundary.
+  for (const key of Object.keys(observed)) {
+    if (!Object.hasOwn(expected, key)) {
+      continue;
+    }
+    const entry = `\t\t${key} => ${expected[key]}\n`;
+    if (block.startsWith(entry, offset)) {
+      offset += entry.length;
+      remaining.delete(key);
+    }
   }
-  const exitReason = fields.get("last exit reason")?.trim();
-  if (exitReason) {
-    runtime.lastExitReason = exitReason;
-  }
-  return {
-    fields,
-    runtime,
-    arguments: block("arguments")
-      ?.split("\n")
-      .filter((line) => line.startsWith("\t\t"))
-      .map((line) => line.slice(2)),
-    environment: block("environment") ?? "",
-    environmentBlocks: [
-      ...output.matchAll(/^\t(?:inherited |default )?environment = \{\n([\s\S]*?)^\t\}/gm),
-    ]
-      .map((match) => match[1] ?? "")
-      .join("\n"),
+  return offset === block.length && remaining.size === 0;
+}
+
+/** kickstart retains the loaded arguments and inline environment. */
+export function launchAgentNeedsReloadSync(env: GatewayServiceEnv, timeoutMs = 2_000): boolean {
+  const label = resolveLaunchAgentLabel(env);
+  const target = `${resolveLaunchAgentGuiDomain()}/${label}`;
+  const options = {
+    env: resolveServiceManagerEnv(),
+    encoding: "utf8" as const,
+    timeout: Math.max(1, Math.min(timeoutMs, 2_000)),
   };
+  const loaded = spawnSync("launchctl", ["print", target], options);
+  const plist =
+    loaded.status === 0 && !loaded.error
+      ? spawnSync(
+          "/usr/bin/plutil",
+          ["-convert", "json", "-o", "-", "--", resolveLaunchAgentPlistPath(env)],
+          options,
+        )
+      : undefined;
+  if (!plist || plist.error || plist.status !== 0) {
+    return false;
+  }
+  try {
+    const job = parseLaunchctlJob(loaded.stdout, target);
+    const definition = safeParseJsonRecord(plist.stdout);
+    const args = definition?.ProgramArguments;
+    // Only a known difference reloads; otherwise kickstart, which needs no readable plist.
+    if (!isStringArray(args) || !args.length || !job.arguments?.length) {
+      return false;
+    }
+    if (!isDeepStrictEqual(args, job.arguments)) {
+      return true;
+    }
+    const environment = definition?.EnvironmentVariables ?? {};
+    return (
+      job.environment !== undefined &&
+      isStringRecord(environment) &&
+      !launchAgentPrintMatchesEnvironment(job.environment, environment, label)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Observe the discovered job's loaded command and runtime without granting lifecycle authority. */
@@ -152,14 +206,7 @@ export async function readLoadedLaunchAgentState(
     args,
     resolveLaunchAgentEnvironmentReadOptions(env, label),
   );
-  const environment: Record<string, string> = {};
-  for (const line of job.environment.split("\n").filter(Boolean)) {
-    const match = /^\t\t([A-Za-z_][A-Za-z0-9_]*) => (.*)$/.exec(line);
-    if (!match || Object.hasOwn(environment, match[1]!)) {
-      throw new Error("Loaded LaunchAgent environment is unavailable.");
-    }
-    environment[match[1]!] = match[2]!;
-  }
+  const environment = parseLoadedLaunchAgentEnvironment(job.environment ?? "");
   const command: GatewayServiceCommandConfig = {
     programArguments: layout ? args.slice(layout.commandStartIndex) : args,
     ...(job.fields.get("working directory")
@@ -206,29 +253,19 @@ export async function readCorrespondingLaunchAgentCommand(
   const args = plist?.ProgramArguments;
   const environment = plist?.EnvironmentVariables ?? {};
   if (
-    !Array.isArray(args) ||
-    !args.every((arg): arg is string => typeof arg === "string") ||
+    !isStringArray(args) ||
     !isStringRecord(environment) ||
     (plist?.Program ?? args[0]) !== observation.program
   ) {
     return null;
   }
-  const loadedEnvironment = { ...observation.environment };
-  // launchd-current-service recognizes this native label marker. It is not a user override.
-  if (
-    !Object.hasOwn(environment, "XPC_SERVICE_NAME") &&
-    loadedEnvironment.XPC_SERVICE_NAME === label
-  ) {
-    delete loadedEnvironment.XPC_SERVICE_NAME;
-  }
-  // launchd adds logging metadata even when the plist declares no environment.
-  if (!Object.hasOwn(environment, "OSLogRateLimit")) {
-    delete loadedEnvironment.OSLogRateLimit;
-  }
   if (
     !isDeepStrictEqual(args, observation.programArguments) ||
     (plist?.WorkingDirectory || undefined) !== observation.workingDirectory ||
-    !isDeepStrictEqual(environment, loadedEnvironment)
+    !isDeepStrictEqual(
+      withLaunchAgentEnvironmentMetadata(environment, observation.environment, label),
+      observation.environment,
+    )
   ) {
     return null;
   }
@@ -248,13 +285,13 @@ export async function readLaunchAgentProgramArguments(
     ...resolveLaunchAgentEnvironmentReadOptions(env, label),
     ...options,
   });
-  if (!command && options?.requireEffective) {
+  if (!command && options?.requireEffective && !options.allowMissingDefinition) {
     // A removed plist can leave its job registered; only launchd can prove absence.
     const timeoutMs =
       options.timeoutMs && options.timeoutMs > 0 ? Math.min(options.timeoutMs, 5_000) : 5_000;
     const [probe, system] = await Promise.all([
       probeLaunchAgentState(`${resolveLaunchAgentGuiDomain()}/${label}`, timeoutMs).catch(
-        () => null,
+        ignoreNonCleanupCommandError,
       ),
       inspectSystemLaunchDaemonOwnership(label, { timeoutMs, scanInstalledPlists: false }),
     ]);
@@ -287,7 +324,7 @@ export async function resolveLaunchAgentGatewayContext(env: GatewayServiceEnv): 
   if (serviceKind && serviceKind !== GATEWAY_SERVICE_KIND) {
     return { env, port: null, probeHosts: [] };
   }
-  const command = await readLaunchAgentProgramArguments(env).catch(() => null);
+  const command = await readLaunchAgentProgramArguments(env).catch(ignoreNonCleanupCommandError);
   return {
     env: mergeGatewayServiceEnv(env, command),
     port:
@@ -325,11 +362,13 @@ export async function bootstrapLaunchAgentOrThrow(params: {
   serviceTarget: string;
   plistPath: string;
   actionHint: string;
+  onBootstrapAttempted?: () => void;
   onMutation?: (mode: "enable" | "bootstrap") => void;
   skipEnable?: boolean;
   preserveAutoStart?: boolean;
   preservedEnabled?: boolean;
   assertCurrent?: () => void;
+  deadline?: GatewayServiceControlArgs["deadline"];
   // Opt-in for callers that just issued `bootout` on this label. Only those can
   // race a pending teardown, so start/install/recovery paths keep failing fast
   // on an unrelated EIO instead of waiting out the teardown deadline.
@@ -340,7 +379,7 @@ export async function bootstrapLaunchAgentOrThrow(params: {
     const label = params.serviceTarget.slice(params.domain.length + 1);
     let enabled = params.preservedEnabled;
     if (enabled === undefined) {
-      const state = await execLaunchctl(["print-disabled", params.domain]);
+      const state = await execLaunchctl(["print-disabled", params.domain], params.deadline);
       if (state.code !== 0) {
         throw new Error(`launchctl print-disabled failed: ${formatLaunchctlResultDetail(state)}`);
       }
@@ -348,7 +387,7 @@ export async function bootstrapLaunchAgentOrThrow(params: {
     }
     params.assertCurrent?.();
     if (!enabled) {
-      const enable = await execLaunchctl(["enable", params.serviceTarget]);
+      const enable = await execLaunchctl(["enable", params.serviceTarget], params.deadline);
       if (enable.code !== 0) {
         throw new Error(`launchctl enable failed: ${formatLaunchctlResultDetail(enable)}`);
       }
@@ -363,7 +402,7 @@ export async function bootstrapLaunchAgentOrThrow(params: {
     if (!enabled) {
       try {
         params.assertCurrent?.();
-        const disable = await execLaunchctl(["disable", params.serviceTarget]);
+        const disable = await execLaunchctl(["disable", params.serviceTarget], params.deadline);
         if (disable.code !== 0) {
           throw new Error(
             `LaunchAgent disabled policy could not be restored: ${formatLaunchctlResultDetail(disable)}`,
@@ -373,15 +412,7 @@ export async function bootstrapLaunchAgentOrThrow(params: {
         failures.push(error);
       }
     }
-    if (failures.length === 1) {
-      throw failures[0];
-    }
-    if (failures.length > 1) {
-      throw new AggregateError(
-        failures,
-        "LaunchAgent bootstrap and disabled-policy restoration failed.",
-      );
-    }
+    throwCollectedErrors(failures, "LaunchAgent bootstrap and disabled-policy restoration failed.");
     if (boot.status === "rejected") {
       throw boot.reason;
     }
@@ -392,15 +423,21 @@ export async function bootstrapLaunchAgentOrThrow(params: {
   // paths must clear it before asking launchd to load the job again.
   if (!params.skipEnable) {
     params.assertCurrent?.();
-    const enable = await execLaunchctl(["enable", params.serviceTarget]);
+    const enable = await execLaunchctl(["enable", params.serviceTarget], params.deadline);
     if (enable.code === 0) {
       params.onMutation?.("enable");
     }
   }
-  const teardownDeadline = Date.now() + LAUNCH_AGENT_BOOTSTRAP_TEARDOWN_TIMEOUT_MS;
+  const teardownDeadline = performance.now() + LAUNCH_AGENT_BOOTSTRAP_TEARDOWN_TIMEOUT_MS;
+  let onFirstAttempt = params.onBootstrapAttempted;
   for (;;) {
     params.assertCurrent?.();
-    const boot = await execLaunchctl(["bootstrap", params.domain, params.plistPath]);
+    onFirstAttempt?.();
+    onFirstAttempt = undefined;
+    const boot = await execLaunchctl(
+      ["bootstrap", params.domain, params.plistPath],
+      params.deadline,
+    );
     if (boot.code === 0) {
       params.onMutation?.("bootstrap");
       return "bootstrapped";
@@ -417,13 +454,16 @@ export async function bootstrapLaunchAgentOrThrow(params: {
       );
     }
     if (boot.termination === "exit" && isLaunchctlOperationAlreadyInProgress(detail)) {
-      const state = await probeLaunchAgentState(params.serviceTarget);
+      const state = await probeLaunchAgentState(
+        params.serviceTarget,
+        params.deadline?.remainingMs(),
+      );
       if (state.state === "running" || state.state === "stopped") {
         params.onMutation?.("bootstrap");
         return "already-loaded";
       }
     }
-    const remainingMs = teardownDeadline - Date.now();
+    const remainingMs = teardownDeadline - performance.now();
     if (
       !params.retryPendingTeardown ||
       !isLaunchctlBootstrapPendingTeardown(boot) ||
@@ -431,15 +471,16 @@ export async function bootstrapLaunchAgentOrThrow(params: {
     ) {
       throw new Error(`launchctl bootstrap failed: ${detail}`, { cause: boot });
     }
-    await sleep(Math.min(LAUNCH_AGENT_BOOTSTRAP_TEARDOWN_POLL_MS, remainingMs));
+    await sleep(
+      Math.min(
+        LAUNCH_AGENT_BOOTSTRAP_TEARDOWN_POLL_MS,
+        remainingMs,
+        params.deadline?.remainingMs() ?? Infinity,
+      ),
+      params.deadline?.signal,
+    );
   }
 }
-type LaunchctlPrintInfo = {
-  state?: string;
-  pid?: number;
-  lastExitStatus?: number;
-  lastExitReason?: string;
-};
 
 export function parseLaunchAgentEnabled(output: string, label: string): boolean {
   const labelPrefix = `"${label}"`;

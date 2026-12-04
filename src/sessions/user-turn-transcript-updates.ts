@@ -1,46 +1,60 @@
-import { redactTranscriptText } from "../agents/transcript-redact-text.js";
+import { publishTranscriptUpdate } from "../config/sessions/session-accessor.sqlite-events.js";
 import {
-  publishTranscriptUpdate,
-  readActiveTranscriptEntryAnchor,
-  rewriteTranscriptMessageAtAnchor,
-} from "../config/sessions/session-accessor.js";
-import { SessionTranscriptWriterClaimReboundError } from "../config/sessions/transcript-write-context.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { isUserMessage, readModelPromptProjection } from "./user-turn-transcript.message.js";
+  capturePreparedTranscriptModelPromptProjection,
+  rewritePreparedTranscriptMessageAtAnchor,
+} from "../config/sessions/session-message-rewrite.js";
+import type { PersistedUserTurnMessage } from "./user-turn-input.types.js";
 import {
-  normalizePersistedSteerTargetRunId,
-  rewritePersistedSteerTargetRunId,
-} from "./user-turn-transcript.metadata.js";
+  isUserMessage,
+  prepareModelPromptProjection,
+  readModelPromptProjection,
+} from "./user-turn-transcript.message.js";
+import { normalizePersistedSteerTargetRunId } from "./user-turn-transcript.metadata.js";
 import type {
-  PersistedUserTurnMessage,
+  NativeSteerInputIdentity,
+  PreparedModelPromptProjection,
   UserTurnTranscriptAdmissionReceipt,
 } from "./user-turn-transcript.types.js";
 
-export async function confirmPersistedSteerTargetRunId(params: {
-  admission: UserTurnTranscriptAdmissionReceipt;
-  targetRunId: string;
-}): Promise<
+export async function confirmPersistedSteerTargetRunId(
+  receipt: UserTurnTranscriptAdmissionReceipt,
+  targetRunId: string,
+  nativeInputIdentity?: NativeSteerInputIdentity,
+): Promise<
   | {
       admission: UserTurnTranscriptAdmissionReceipt;
       message: PersistedUserTurnMessage;
     }
   | undefined
 > {
-  const rewritten = await rewriteTranscriptMessageAtAnchor(params.admission, (message) => {
+  const rewritten = await rewritePreparedTranscriptMessageAtAnchor(receipt, (message) => {
     if (!isUserMessage(message)) {
       return undefined;
     }
-    const currentTarget = normalizePersistedSteerTargetRunId(
-      message["__openclaw"]?.steerTargetRunId,
-    );
-    return currentTarget === params.targetRunId
-      ? undefined
-      : rewritePersistedSteerTargetRunId(message, params.targetRunId);
+    const existing = message["__openclaw"];
+    let changed = normalizePersistedSteerTargetRunId(existing?.steerTargetRunId) !== targetRunId;
+    for (const [key, value] of Object.entries(nativeInputIdentity ?? {})) {
+      if (existing?.[key] === value) {
+        continue;
+      }
+      if (existing?.[key] !== undefined) {
+        throw new Error(
+          "Accepted native input identity conflicts with the committed transcript row.",
+        );
+      }
+      changed = true;
+    }
+    return changed
+      ? {
+          ...message,
+          __openclaw: { ...existing, steerTargetRunId: targetRunId, ...nativeInputIdentity },
+        }
+      : undefined;
   });
   if (!rewritten) {
     return undefined;
   }
-  const admission = { ...params.admission, generation: rewritten.generation };
+  const admission = { ...receipt, generation: rewritten.generation };
   await publishTranscriptUpdate(admission, {
     message: rewritten.message,
     messageId: admission.entryId,
@@ -49,72 +63,67 @@ export async function confirmPersistedSteerTargetRunId(params: {
   return { admission, message: rewritten.message };
 }
 
-export async function capturePersistedModelPromptProjection(params: {
+type ModelPromptProjectionParams = {
   admission: UserTurnTranscriptAdmissionReceipt;
   message: PersistedUserTurnMessage;
   text: string;
-  requestLocal?: boolean;
-  config?: OpenClawConfig;
   assertCurrent: () => void;
   assertWritable: () => void;
+  /**
+   * An `external` harness (its runtime builds the prompt) already dispatched the turn without
+   * a projection: its transcript text stays frozen. A `captures` dispatch never reaches here.
+   */
+  externalDispatch: boolean;
   onCommitted: (
     admission: UserTurnTranscriptAdmissionReceipt,
     message: PersistedUserTurnMessage,
   ) => void;
-}): Promise<PersistedUserTurnMessage> {
-  params.assertCurrent();
-  const text = redactTranscriptText(params.text, params.config);
-  const projected = (candidate: PersistedUserTurnMessage): PersistedUserTurnMessage => ({
-    ...candidate,
-    __openclaw: { ...candidate["__openclaw"], modelPromptProjection: { version: 1, text } },
-  });
-  // Request-local text crosses the provider boundary under the same redaction, never durably.
-  if (params.requestLocal) {
-    return projected(params.message);
+};
+
+export function preparePersistedModelPromptProjection(
+  params: ModelPromptProjectionParams,
+): PreparedModelPromptProjection | undefined {
+  if (readModelPromptProjection(params.message) !== undefined) {
+    prepareModelPromptProjection(params.message, params.text);
+    return undefined;
   }
-  const requireMatchingProjection = (candidate: PersistedUserTurnMessage) => {
-    const existing = readModelPromptProjection(candidate);
-    if (existing !== undefined && existing !== text) {
-      throw new Error("A captured user-turn model prompt projection cannot be changed");
-    }
-    return existing !== undefined;
-  };
-  if (requireMatchingProjection(params.message)) {
-    return params.message;
+  if (params.externalDispatch) {
+    return undefined;
   }
   params.assertWritable();
-  let captured: PersistedUserTurnMessage | undefined;
-  const rewritten = await rewriteTranscriptMessageAtAnchor(params.admission, (candidate) => {
-    params.assertWritable();
-    // Only the still-active admitted row may gain a projection; a moved branch keeps its bytes.
-    if (readActiveTranscriptEntryAnchor(params.admission)?.rawSeq !== params.admission.rawSeq) {
-      throw new SessionTranscriptWriterClaimReboundError();
-    }
-    if (!isUserMessage(candidate)) {
-      throw new Error("Model prompt projection lost its canonical user turn");
-    }
-    if (requireMatchingProjection(candidate)) {
-      captured = candidate;
-      return undefined;
-    }
-    return projected(candidate);
-  });
-  params.assertCurrent();
-  if (!rewritten) {
-    if (!captured) {
-      // The anchored row was replaced before the rewrite; never attach to its successor.
-      throw new SessionTranscriptWriterClaimReboundError();
-    }
-    params.onCommitted(params.admission, captured);
-    return captured;
+  return {
+    intent: { anchor: params.admission, text: params.text },
+    async onCommitted(rewritten) {
+      if (!rewritten || !isUserMessage(rewritten.message)) {
+        throw new Error("Model prompt projection lost its canonical user turn");
+      }
+      const admission = { ...params.admission, generation: rewritten.generation };
+      params.onCommitted(admission, rewritten.message);
+      if (!rewritten.unchanged) {
+        await publishTranscriptUpdate(admission, {
+          message: rewritten.message,
+          messageId: admission.entryId,
+          messageSeq: admission.activeMessagePosition + 1,
+        });
+      }
+      return rewritten.message;
+    },
+  };
+}
+
+export async function capturePersistedModelPromptProjection(
+  params: ModelPromptProjectionParams,
+): Promise<PersistedUserTurnMessage> {
+  const prepared = preparePersistedModelPromptProjection(params);
+  if (!prepared) {
+    return params.message;
   }
-  const admission = { ...params.admission, generation: rewritten.generation };
-  params.onCommitted(admission, rewritten.message);
-  await publishTranscriptUpdate(admission, {
-    message: rewritten.message,
-    messageId: admission.entryId,
-    messageSeq: admission.activeMessagePosition + 1,
-  });
+  const rewritten = await capturePreparedTranscriptModelPromptProjection(
+    prepared.intent.anchor,
+    prepared.intent.text,
+    params.assertWritable,
+  );
+  const message = await prepared.onCommitted(rewritten);
   params.assertCurrent();
-  return rewritten.message;
+  return message;
 }

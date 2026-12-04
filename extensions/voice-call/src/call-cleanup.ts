@@ -58,7 +58,7 @@ export function createCallCleanup(deps: CleanupDependencies): CallCleanup {
   if (!stateRuntime) {
     throw new Error("Voice Call cleanup state runtime not initialized");
   }
-  const store = stateRuntime.openKeyedStore<CleanupIntent>({
+  const store = stateRuntime.openKeyedStoreV2<CleanupIntent>({
     namespace: CLEANUP_NAMESPACE,
     maxEntries: MAX_PENDING_CLEANUPS,
     overflowPolicy: "reject-new",

@@ -37,6 +37,8 @@ describe("generateHybridAudioUrl", () => {
 
     vi.stubEnv("PATH", emptyBinDir);
     vi.stubEnv("VOICE_MESSAGES_DIR", outputDir);
+    vi.stubEnv("VOICE_CALL_AUDIO_BASE_URL", undefined);
+    vi.stubEnv("AUDIO_BASE_URL", undefined);
     textToSpeech.mockResolvedValue({ success: true, audioPath: privateAudio });
 
     const result = await generateHybridAudioUrl({

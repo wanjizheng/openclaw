@@ -51,6 +51,7 @@ describe("managed headless tab creation", () => {
     await expect(
       openclawProfile(true).openTab("https://example.com", {
         signal: controller.signal,
+        timeoutMs: 9000,
       }),
     ).resolves.toMatchObject({ targetId: "NEW", url: "https://example.com" });
 
@@ -60,6 +61,7 @@ describe("managed headless tab creation", () => {
         url: "https://example.com",
         headless: true,
         signal: controller.signal,
+        timeoutMs: 9000,
       }),
     );
     expect(create).not.toHaveBeenCalled();

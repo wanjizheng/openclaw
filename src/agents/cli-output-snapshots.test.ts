@@ -1,33 +1,36 @@
 import { describe, expect, it } from "vitest";
-import { createCliJsonlStreamingParser } from "./cli-output-stream.js";
-
-const BACKEND = {
-  command: "claude",
-  output: "jsonl",
-  jsonlDialect: "claude-stream-json",
-} as const;
-
-function joinJsonlFrames(...frames: unknown[]) {
-  return frames.map((frame) => JSON.stringify(frame)).join("\n");
-}
-
-function claudeTextDelta(text: string) {
-  return {
-    type: "stream_event",
-    event: { type: "content_block_delta", delta: { type: "text_delta", text } },
-  };
-}
+import { createClaudeParser, claudeTextDelta, joinJsonlFrames } from "./cli-output.test-helpers.js";
 
 function claudePartialSnapshot(id: string, content: unknown[]) {
   return { type: "assistant", message: { id, content, stop_reason: null } };
 }
 
 describe("Claude CLI assistant snapshots", () => {
+  it("leaves only streamed text after the last native record as an interrupted tail", () => {
+    const replies: unknown[] = [];
+    const parser = createClaudeParser({ onNativeReply: (reply) => replies.push(reply) });
+    parser.push(
+      joinJsonlFrames(
+        { type: "system", subtype: "init", session_id: "native" },
+        { ...claudePartialSnapshot("msg-1", [{ type: "text", text: "Hello" }]), uuid: "a-1" },
+        "",
+      ),
+    );
+    parser.finish();
+    // The snapshot's own text belongs to its native row, not to the cut-off tail.
+    expect(replies).toEqual([
+      { text: "Hello", cliSessionId: "native", externalId: "a-1", timestamp: expect.any(Number) },
+    ]);
+    expect(parser.getOutput()?.pendingNativeText).toBeUndefined();
+
+    parser.push(joinJsonlFrames(claudeTextDelta(" and then"), ""));
+    parser.finish();
+    expect(parser.getOutput()?.pendingNativeText).toBe("and then");
+  });
+
   it("streams cumulative snapshots as incremental deltas", () => {
     const deltas: Array<{ text: string; delta: string }> = [];
-    const parser = createCliJsonlStreamingParser({
-      backend: BACKEND,
-      providerId: "claude-cli",
+    const parser = createClaudeParser({
       onAssistantDelta: ({ text, delta }) => deltas.push({ text, delta }),
     });
 
@@ -49,9 +52,7 @@ describe("Claude CLI assistant snapshots", () => {
 
   it("deduplicates stream-event text repeated by a snapshot", () => {
     const deltas: Array<{ text: string; delta: string }> = [];
-    const parser = createCliJsonlStreamingParser({
-      backend: BACKEND,
-      providerId: "claude-cli",
+    const parser = createClaudeParser({
       onAssistantDelta: ({ text, delta }) => deltas.push({ text, delta }),
     });
 
@@ -76,9 +77,7 @@ describe("Claude CLI assistant snapshots", () => {
     const commentary: string[] = [];
     const tools: string[] = [];
     const deltas: Array<{ text: string; delta: string }> = [];
-    const parser = createCliJsonlStreamingParser({
-      backend: BACKEND,
-      providerId: "claude-cli",
+    const parser = createClaudeParser({
       onAssistantDelta: ({ text, delta }) => deltas.push({ text, delta }),
       onCommentaryText: (text) => commentary.push(text),
       onToolUseStart: (tool) => tools.push(tool.name),
@@ -105,9 +104,7 @@ describe("Claude CLI assistant snapshots", () => {
 
   it("preserves tool-split snapshots when commentary is disabled", () => {
     const deltas: Array<{ text: string; delta: string }> = [];
-    const parser = createCliJsonlStreamingParser({
-      backend: BACKEND,
-      providerId: "claude-cli",
+    const parser = createClaudeParser({
       onAssistantDelta: ({ text, delta }) => deltas.push({ text, delta }),
     });
 
@@ -134,9 +131,7 @@ describe("Claude CLI assistant snapshots", () => {
   it("keeps nested tool-result text out of the visible snapshot", () => {
     const deltas: string[] = [];
     const toolResults: unknown[] = [];
-    const parser = createCliJsonlStreamingParser({
-      backend: BACKEND,
-      providerId: "claude-cli",
+    const parser = createClaudeParser({
       onAssistantDelta: ({ delta }) => deltas.push(delta),
       onToolResult: ({ result }) => toolResults.push(result),
     });
@@ -164,9 +159,7 @@ describe("Claude CLI assistant snapshots", () => {
   it("routes leading tagged reasoning before visible snapshot text", () => {
     const thinking: string[] = [];
     const visible: string[] = [];
-    const parser = createCliJsonlStreamingParser({
-      backend: BACKEND,
-      providerId: "claude-cli",
+    const parser = createClaudeParser({
       onAssistantDelta: ({ delta }) => visible.push(delta),
       onThinkingDelta: ({ delta }) => thinking.push(delta),
     });
@@ -216,9 +209,7 @@ describe("Claude CLI assistant snapshots", () => {
     },
   ])("does not stream a snapshot with $name", ({ record }) => {
     const deltas: string[] = [];
-    const parser = createCliJsonlStreamingParser({
-      backend: BACKEND,
-      providerId: "claude-cli",
+    const parser = createClaudeParser({
       onAssistantDelta: ({ delta }) => deltas.push(delta),
     });
 

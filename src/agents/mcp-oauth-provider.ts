@@ -1,12 +1,17 @@
 /** MCP SDK OAuth provider backed by canonical OpenClaw state. */
 import { randomUUID } from "node:crypto";
-import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
-import type { OAuthClientMetadata, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
-import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type {
+  OAuthClientProvider,
+  OAuthClientMetadata,
+  OAuthTokens,
+  FetchLike,
+} from "@modelcontextprotocol/client";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { OpenClawStateAsyncLeaseContext } from "../state/openclaw-state-lease.js";
 import type { OpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.types.js";
 import type { McpOAuthIdentity } from "./mcp-oauth-identity.js";
+import type { McpOAuthRefreshBoundary } from "./mcp-oauth-refresh-boundary.js";
+import { mcpOAuthAuthorizationRequiredError } from "./mcp-oauth-store.authorization.js";
 import { readMcpOAuthStore, mutateMcpOAuthStore, type McpOAuthStore } from "./mcp-oauth-store.js";
 import { MCP_OAUTH_DEFAULT_REDIRECT_URL } from "./mcp-oauth-store.mutations.js";
 import type { McpOAuthMutation } from "./mcp-oauth-store.types.js";
@@ -25,10 +30,12 @@ export type McpOAuthLoginLifecycle = {
   onTokensSaved: () => void;
 };
 
-type McpOAuthMutationAuthority = {
-  assertCurrent: () => void;
-  beforeCommit?: () => void;
-};
+export class McpOAuthCredentialsRetainedError extends Error {
+  constructor() {
+    super("Existing authentication was retained. Use the CLI sign-in flow.");
+    this.name = "McpOAuthCredentialsRetainedError";
+  }
+}
 
 function resolveTokenExpiresAt(tokens: OAuthTokens): number | undefined {
   const expiresIn = tokens.expires_in;
@@ -55,24 +62,8 @@ function resolveOAuthRedirectUrl(config: McpOAuthConfig, store: McpOAuthStore = 
   );
 }
 
-function buildOAuthClientMetadata(
-  config: McpOAuthConfig,
-  store: McpOAuthStore = {},
-): OAuthClientMetadata {
-  const redirectUrl = resolveOAuthRedirectUrl(config, store);
-  return {
-    client_name: "OpenClaw MCP",
-    redirect_uris: [redirectUrl],
-    grant_types: ["authorization_code", "refresh_token"],
-    response_types: ["code"],
-    token_endpoint_auth_method: "none",
-    ...(normalizeOptionalString(config.scope)
-      ? { scope: normalizeOptionalString(config.scope) }
-      : {}),
-  };
-}
-
-function hasRegisteredOAuthRedirect(redirectUris: string[], redirectUrl: string): boolean {
+/** Whether a dynamically registered client accepts this redirect (RFC 8252 loopback ports). */
+export function hasRegisteredOAuthRedirect(redirectUris: string[], redirectUrl: string): boolean {
   if (redirectUris.includes(redirectUrl)) {
     return true;
   }
@@ -111,37 +102,24 @@ export async function createMcpOAuthClientProvider(params: {
   config?: McpOAuthConfig;
   allowAuthorizationRedirect?: boolean;
   suppressStoredTokens?: boolean;
+  replaceAuthorization?: boolean;
   lease: OpenClawStateAsyncLeaseContext;
   login?: McpOAuthLoginLifecycle;
   storeContext: OpenClawStateWorkerContext;
+  refreshBoundary?: McpOAuthRefreshBoundary;
 }): Promise<OAuthClientProvider> {
   const config = params.config ?? {};
   const storeKey = params.identity.storeKey;
   const storeContext = params.storeContext;
   let preparedVerifier: string | undefined;
   let prepared: { redirectUrl?: string } | { error: unknown } = {};
-  let preparation = 0;
-  let nextWrite = 0;
-  let lastSettledWrite = 0;
-  const settleWrite = (write: number, value: typeof prepared) => {
-    if (write < lastSettledWrite) {
-      return;
-    }
-    lastSettledWrite = write;
-    // Reads dispatched before settlement may still carry the pre-write snapshot.
-    preparation++;
-    prepared = value;
-  };
   const readStore = async () => {
     params.login?.assertCurrent();
-    const currentPreparation = ++preparation;
     const store = await readMcpOAuthStore(storeKey, storeContext);
     params.login?.assertCurrent();
     await params.lease.assertOwned();
     params.login?.assertCurrent();
-    if (currentPreparation === preparation) {
-      prepared = { redirectUrl: store.redirectUrl };
-    }
+    prepared = { redirectUrl: store.redirectUrl };
     return store;
   };
   await readStore();
@@ -151,9 +129,7 @@ export async function createMcpOAuthClientProvider(params: {
     options: { beforeCommit?: () => void; onAcknowledged?: () => void } = {},
   ) => {
     params.login?.assertCurrent();
-    preparation++;
-    const write = ++nextWrite;
-    const authority: McpOAuthMutationAuthority | undefined = params.login
+    const authority = params.login
       ? { assertCurrent: params.login.assertCurrent, beforeCommit: options.beforeCommit }
       : undefined;
     try {
@@ -165,11 +141,11 @@ export async function createMcpOAuthClientProvider(params: {
       // Record acknowledged persistence before a later authority loss can reject publication.
       options.onAcknowledged?.();
       params.login?.assertCurrent();
-      settleWrite(write, { redirectUrl: store.redirectUrl });
+      prepared = { redirectUrl: store.redirectUrl };
       return store;
     } catch (error) {
-      // A possible commit invalidates earlier reads until a new read is acknowledged.
-      settleWrite(write, { error });
+      // Failed writes leave metadata unavailable until a new read is acknowledged.
+      prepared = { error };
       throw error;
     }
   };
@@ -182,9 +158,7 @@ export async function createMcpOAuthClientProvider(params: {
   const assertAuthorizationRedirectAllowed = () => {
     params.login?.assertCurrent();
     if (params.allowAuthorizationRedirect !== true) {
-      throw new Error(
-        `MCP server "${params.identity.serverName}" requires OAuth authorization. Run openclaw mcp login ${params.identity.serverName}.`,
-      );
+      throw mcpOAuthAuthorizationRequiredError(params.identity, storeContext.admission);
     }
   };
   return {
@@ -192,8 +166,17 @@ export async function createMcpOAuthClientProvider(params: {
       return resolveOAuthRedirectUrl(config, preparedStore());
     },
     clientMetadataUrl: normalizeOptionalString(config.clientMetadataUrl),
-    get clientMetadata() {
-      return buildOAuthClientMetadata(config, preparedStore());
+    get clientMetadata(): OAuthClientMetadata {
+      const redirectUrl = resolveOAuthRedirectUrl(config, preparedStore());
+      const scope = normalizeOptionalString(config.scope);
+      return {
+        client_name: "OpenClaw MCP",
+        redirect_uris: [redirectUrl],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        ...(scope ? { scope } : {}),
+      };
     },
     async state() {
       assertAuthorizationRedirectAllowed();
@@ -202,6 +185,9 @@ export async function createMcpOAuthClientProvider(params: {
         params.login.assertCurrent();
         if (
           store.tokens?.access_token &&
+          // Only an earlier attempt's fenced claim makes these tokens unusable; this attempt's own
+          // failed refresh still reports instead of starting authorization.
+          (!store.refreshClaim || store.refreshClaim === params.refreshBoundary?.claim) &&
           store.pendingAuthorizationChallenge?.requiresAuthorization !== true &&
           (store.tokenExpiresAt === undefined || store.tokenExpiresAt > Date.now())
         ) {
@@ -221,7 +207,6 @@ export async function createMcpOAuthClientProvider(params: {
       // only an explicit login may start registration with another issuer.
       if (!canReuseStoredTokens(store)) {
         assertAuthorizationRedirectAllowed();
-        return undefined;
       }
       const clientInformation = store.clientInformation;
       // Re-register an unused client when the callback changes. Saved tokens remain
@@ -253,11 +238,24 @@ export async function createMcpOAuthClientProvider(params: {
       }
       const store = await readStore();
       params.login?.assertCurrent();
+      if (store.refreshClaim && store.refreshClaim !== params.refreshBoundary?.claim) {
+        if (params.allowAuthorizationRedirect) {
+          return undefined;
+        }
+        throw new Error("MCP OAuth refresh outcome is uncertain; sign in again.");
+      }
       return canReuseStoredTokens(store) ? store.tokens : undefined;
     },
     async saveTokens(tokens) {
+      params.refreshBoundary?.assertTokens(tokens);
       await updateStore(
-        { kind: "tokens", tokens, tokenExpiresAt: resolveTokenExpiresAt(tokens) },
+        {
+          kind: "tokens",
+          tokens,
+          tokenExpiresAt: resolveTokenExpiresAt(tokens),
+          ...(params.replaceAuthorization ? { replaceAuthorization: true } : {}),
+          ...(params.refreshBoundary?.claim ? { refreshClaim: params.refreshBoundary.claim } : {}),
+        },
         {
           beforeCommit: params.login?.beforeTokensSaved,
           onAcknowledged: params.login?.onTokensSaved,
@@ -311,8 +309,9 @@ export async function createMcpOAuthClientProvider(params: {
     },
     async invalidateCredentials(scope) {
       params.login?.assertCurrent();
+      params.refreshBoundary?.assertCanInvalidate();
       if (params.login) {
-        throw new Error("Existing authentication was retained. Use the CLI sign-in flow.");
+        throw new McpOAuthCredentialsRetainedError();
       }
       await updateStore({
         kind: "invalidate",

@@ -1,7 +1,7 @@
 import type {
   WorkerGatewayToolCancelParams,
   WorkerGatewayToolInvokeParams,
-  WorkerGatewayToolResult,
+  WorkerGatewayToolInvokeResult,
   WorkerGatewayToolUpdateFrame,
   WorkerToolSurface,
 } from "../../../packages/gateway-protocol/src/schema/worker-gateway-tool.js";
@@ -11,16 +11,21 @@ import type { WorkerConnectionIdentity } from "./connection-identity.js";
 export type WorkerGatewayToolSink = { send(frame: WorkerGatewayToolUpdateFrame): void };
 
 export type WorkerGatewayToolRuntime = {
+  applyPromptToolsAllow(toolsAllow?: string[]): string[];
+  getAdditionalInheritedToolNames(): readonly string[];
   getSurface(identity: WorkerConnectionIdentity): Promise<WorkerToolSurface>;
-  getModelTools(
-    identity: WorkerConnectionIdentity,
-  ): Promise<NonNullable<WorkerInferenceContext["tools"]>>;
+  getPromptProjection(identity: WorkerConnectionIdentity): Promise<{
+    tools: NonNullable<WorkerInferenceContext["tools"]>;
+    toolSchemaDirectoryPrompt?: string;
+    /** Run-granted deferred tools, listed in the turn's context instead of the cached directory. */
+    runGrantedToolDirectory?: string;
+  }>;
   invoke(
     identity: WorkerConnectionIdentity,
     request: WorkerGatewayToolInvokeParams,
     sink: WorkerGatewayToolSink,
     connectionSignal?: AbortSignal,
-  ): Promise<WorkerGatewayToolResult>;
+  ): Promise<WorkerGatewayToolInvokeResult>;
   cancel(request: WorkerGatewayToolCancelParams): { cancelled: boolean };
   abort(): void;
   close(): Promise<void>;

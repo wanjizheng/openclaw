@@ -23,6 +23,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -925,6 +929,132 @@ class GatewaySessionReconnectTest {
     }
 
   @Test
+  fun failedTalkDetachReconnectsOnlyItsOwningSocket() =
+    runBlocking {
+      val ready = Channel<GatewaySession.RequestLease>(Channel.UNLIMITED)
+      val server =
+        startGatewayServer(json = Json) { webSocket, id, method ->
+          webSocket.send(
+            if (method == "connect") {
+              connectResponseFrame(id, capabilities = setOf("talk-session-close-disposition"))
+            } else {
+              """{"type":"res","id":"$id","ok":false,"error":{"code":"UNAVAILABLE","message":"close unavailable"}}"""
+            },
+          )
+        }
+      val harness = createReconnectHarness()
+      try {
+        connectSession(harness.session, server.port, onReady = {
+          ready.trySend(requireNotNull(harness.session.captureRequestLease()))
+        })
+        val original = withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { ready.receive() }
+        val abort = runCatching { original.closeTalkSession("relay-1", TalkSessionCloseDisposition.Abort) }
+        assertTrue(abort.exceptionOrNull() is GatewayRequestRejected)
+        assertTrue(original.isCurrent())
+
+        val detach = runCatching { original.closeTalkSession("relay-1", TalkSessionCloseDisposition.Detach) }
+        assertTrue(detach.exceptionOrNull() is GatewayRequestRejected)
+        val replacement = withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { ready.receive() }
+        assertFalse(original.isCurrent())
+
+        val stale = runCatching { original.closeTalkSession("relay-1", TalkSessionCloseDisposition.Detach) }
+        assertTrue(stale.exceptionOrNull() is GatewayRequestNotEnqueued)
+        assertTrue(replacement.isCurrent())
+      } finally {
+        shutdownReconnectHarness(harness, server)
+      }
+    }
+
+  @Test
+  fun pairingChangedCloseAutomaticallyReauthenticatesWithoutReplayingRejectedEvent() =
+    runBlocking {
+      val json = Json { ignoreUnknownKeys = true }
+      val ready = Channel<GatewaySession.RequestLease>(Channel.UNLIMITED)
+      val disconnected = CompletableDeferred<Pair<Boolean, Boolean>>()
+      val originalLease = AtomicReference<GatewaySession.RequestLease>()
+      val eventCount = AtomicInteger()
+      val server =
+        startGatewayServer(json = json) { webSocket, id, method ->
+          when (method) {
+            "connect" -> {
+              webSocket.send(connectResponseFrame(id))
+            }
+
+            "node.event" -> {
+              if (eventCount.incrementAndGet() == 1) {
+                webSocket.send(
+                  """{"type":"res","id":"$id","ok":false,"error":{"code":"UNAVAILABLE","message":"node pairing changed; reconnect","details":{"code":"PAIRING_CHANGED"}}}""",
+                )
+                webSocket.close(4001, "node pairing changed; reconnect")
+              } else {
+                webSocket.send("""{"type":"res","id":"$id","ok":true,"payload":{}}""")
+              }
+            }
+          }
+        }
+      lateinit var session: GatewaySession
+      val harness =
+        createReconnectHarness(
+          onDisconnected = {
+            originalLease.get()?.let { lease ->
+              disconnected.complete(session.isReady() to lease.isCurrent())
+            }
+          },
+        )
+      session = harness.session
+
+      try {
+        connectSession(session, server.port, onReady = {
+          ready.trySend(requireNotNull(session.captureRequestLease()))
+        })
+        originalLease.set(withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { ready.receive() })
+        val rejected = session.sendNodeEventDetailedForEndpoint(null, "node.host.stats", """{"cpuCount":4,"memoryTotalBytes":8192,"memoryFreeBytes":1024}""")
+        assertFalse(rejected.ok)
+        assertEquals("UNAVAILABLE", rejected.error?.code)
+        assertEquals("PAIRING_CHANGED", rejected.error?.details?.code)
+        assertEquals(false to false, withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { disconnected.await() })
+        val replacement = withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { ready.receive() }
+        assertFalse(originalLease.get().isCurrent())
+        assertTrue(replacement.isCurrent())
+        assertTrue(session.isReady())
+        assertTrue(session.sendNodeEventDetailedForEndpoint(null, "node.host.stats", """{"cpuCount":4,"memoryTotalBytes":8192,"memoryFreeBytes":6144}""").ok)
+
+        val handshakes = server.requestFrames.filter { it["method"]?.jsonPrimitive?.content == "connect" }
+        assertEquals(2, handshakes.size)
+        val devices =
+          handshakes.map {
+            it
+              .getValue("params")
+              .jsonObject
+              .getValue("device")
+              .jsonObject
+          }
+        assertEquals(devices[0].getValue("id"), devices[1].getValue("id"))
+        devices.forEach {
+          assertTrue(
+            it
+              .getValue("signature")
+              .jsonPrimitive.content
+              .isNotBlank(),
+          )
+        }
+        val events = server.requestFrames.filter { it["method"]?.jsonPrimitive?.content == "node.event" }
+        assertEquals(
+          listOf("""{"cpuCount":4,"memoryTotalBytes":8192,"memoryFreeBytes":1024}""", """{"cpuCount":4,"memoryTotalBytes":8192,"memoryFreeBytes":6144}"""),
+          events.map {
+            it
+              .getValue("params")
+              .jsonObject
+              .getValue("payloadJSON")
+              .jsonPrimitive.content
+          },
+        )
+      } finally {
+        shutdownReconnectHarness(harness, server)
+      }
+    }
+
+  @Test
   fun capturedRequestLeaseRejectsReplacementSocketBeforeEnqueue() =
     runBlocking {
       val json = Json { ignoreUnknownKeys = true }
@@ -1803,6 +1933,149 @@ class GatewaySessionReconnectTest {
     }
 
   @Test
+  fun inboundOverloadClosesOnceAndDrainsTheAcceptedConnectToken() =
+    runBlocking {
+      for (limit in listOf("count", "bytes", "frame")) {
+        val authStore = RecordingDeviceAuthStore()
+        val connectRequestId = CompletableDeferred<String>()
+        val blockEventStarted = CountDownLatch(1)
+        val allowBlockEvent = CountDownLatch(1)
+        val terminalCallback = CompletableDeferred<Unit>()
+        val allowTerminalCallback = CountDownLatch(1)
+        val closeRequests = ConcurrentLinkedQueue<Pair<Int, String>>()
+        val terminalCount = AtomicInteger()
+        val retiredEventCount = AtomicInteger()
+        val server =
+          startGatewayServer(json = Json { ignoreUnknownKeys = true }) { _, id, method ->
+            if (method == "connect") connectRequestId.complete(id)
+          }
+        val harness =
+          createReconnectHarness(
+            deviceAuthStore = authStore,
+            onDisconnected = { message ->
+              if (message.contains("inbound", ignoreCase = true)) {
+                terminalCount.incrementAndGet()
+                assertTrue(authStore.savedToken.isCompleted)
+                terminalCallback.complete(Unit)
+                allowTerminalCallback.await(LIFECYCLE_TEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+              }
+            },
+            onEvent = { event, _ ->
+              if (event == "block") {
+                blockEventStarted.countDown()
+                allowBlockEvent.await(LIFECYCLE_TEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+              } else {
+                retiredEventCount.incrementAndGet()
+              }
+            },
+            webSocketFactory = { client, request, listener ->
+              val socket = client.newWebSocket(request, listener)
+              object : WebSocket by socket {
+                override fun close(
+                  code: Int,
+                  reason: String?,
+                ): Boolean {
+                  closeRequests.add(code to reason.orEmpty())
+                  return socket.close(code, reason)
+                }
+              }
+            },
+          )
+        try {
+          connectSession(harness.session, server.port)
+          val requestId = withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { connectRequestId.await() }
+          val connection = readField<Any>(harness.session, "currentConnection")
+          val listener = readField<WebSocketListener>(connection, "listener")
+          val socket = readField<WebSocket>(connection, "socket")
+          val block = """{"type":"event","event":"block","payload":{}}"""
+          val response =
+            """{"type":"res","id":"$requestId","ok":true,"payload":{"auth":{"deviceToken":"issued-token","role":"node","scopes":[]}}}"""
+          val smallEvent = """{"type":"event","event":"queued","payload":{}}"""
+          listener.onMessage(socket, block)
+          assertTrue(blockEventStarted.await(LIFECYCLE_TEST_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+          listener.onMessage(socket, response)
+          when (limit) {
+            "count" -> {
+              repeat(254) { listener.onMessage(socket, smallEvent) }
+            }
+
+            "bytes" -> {
+              val firstBytes = 25 * 1024 * 1024
+              val secondBytes = firstBytes - block.length - response.length
+              listener.onMessage(socket, inboundEventWithUtf8Size(firstBytes))
+              listener.onMessage(socket, inboundEventWithUtf8Size(secondBytes))
+            }
+          }
+          assertTrue("$limit: a full budget must remain usable", closeRequests.isEmpty())
+
+          val overflow = if (limit == "frame") inboundEventWithUtf8Size(25 * 1024 * 1024 + 1) else smallEvent
+          listener.onMessage(socket, overflow)
+          assertEquals("$limit: overload must close the transport", 1013, closeRequests.single().first)
+          assertTrue(closeRequests.single().second.contains("inbound", ignoreCase = true))
+          repeat(3) { listener.onMessage(socket, overflow) }
+          assertEquals(1, closeRequests.size)
+          assertFalse(terminalCallback.isCompleted)
+
+          allowBlockEvent.countDown()
+          withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { terminalCallback.await() }
+          assertEquals("issued-token", authStore.savedToken.await())
+          assertEquals(0, retiredEventCount.get())
+          assertEquals(1, terminalCount.get())
+          allowTerminalCallback.countDown()
+          withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { harness.session.disconnectAndJoin() }
+        } finally {
+          allowBlockEvent.countDown()
+          allowTerminalCallback.countDown()
+          shutdownReconnectHarness(harness, server)
+        }
+      }
+    }
+
+  @Test
+  fun inboundByteBudgetIsReusableAfterAHandlerFails() =
+    runBlocking {
+      val ready = CompletableDeferred<Unit>()
+      val delivered = Channel<Unit>(Channel.UNLIMITED)
+      val server =
+        startGatewayServer(json = Json { ignoreUnknownKeys = true }) { socket, id, _ ->
+          socket.send(connectResponseFrame(id))
+        }
+      val harness =
+        createReconnectHarness(
+          onConnected = { ready.complete(Unit) },
+          onEvent = { event, _ ->
+            if (event == "queued") {
+              delivered.trySend(Unit)
+              error("Synthetic handler failure")
+            }
+          },
+        )
+      try {
+        connectSession(harness.session, server.port)
+        withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { ready.await() }
+        val connection = readField<Any>(harness.session, "currentConnection")
+        val listener = readField<WebSocketListener>(connection, "listener")
+        val socket = readField<WebSocket>(connection, "socket")
+        val frame = inboundEventWithUtf8Size(12 * 1024 * 1024)
+        // Total processed bytes exceed the aggregate budget, but no more than two frames overlap.
+        repeat(5) {
+          listener.onMessage(socket, frame)
+          withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { delivered.receive() }
+        }
+        assertTrue(harness.session.isReady())
+      } finally {
+        shutdownReconnectHarness(harness, server)
+      }
+    }
+
+  private fun inboundEventWithUtf8Size(bytes: Int): String {
+    val prefix = """{"type":"event","event":"queued","payload":""""
+    val suffix = "\"}"
+    val payloadBytes = bytes - prefix.length - suffix.length
+    return prefix + "€".repeat(payloadBytes / 3) + "a".repeat(payloadBytes % 3) + suffix
+  }
+
+  @Test
   fun definitelyUnsentNodeEventRemainsQueued() =
     runBlocking {
       val json = Json { ignoreUnknownKeys = true }
@@ -1835,7 +2108,7 @@ class GatewaySessionReconnectTest {
         socketField.set(connection, RejectFirstSendWebSocket(socket) { rejectedNodeEvent.complete(Unit) })
         val outbox =
           NotificationNodeEventOutbox {
-            harness.session.sendNodeEventWithOutcome(it.event, it.payloadJson)
+            harness.session.sendNodeEventWithOutcomeForEndpoint(null, it.event, it.payloadJson)
           }
         val deliveryJob = launch { outbox.deliver() }
 
@@ -1941,6 +2214,120 @@ class GatewaySessionReconnectTest {
         withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { readyPublished.await() }
         assertEquals(2, callbackCount.get())
         assertEquals("The throwing hello callback must not publish readiness", 1, readyCount.get())
+      } finally {
+        shutdownReconnectHarness(harness, server)
+      }
+    }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun startupAdmissionWaitRetainsItsInputBeyondFiveMinutesAndStopsWithoutReplay() =
+    runTest {
+      val params = """{"message":"Keep this voice turn","idempotencyKey":"original-send"}"""
+      val startup =
+        GatewaySession.ErrorShape(
+          "UNAVAILABLE",
+          "Synthetic preparation",
+          GatewayErrorDetails(null, false, null, reason = "startup-sidecars", method = "chat.send"),
+          retryable = true,
+        )
+      for (ending in listOf("ready", "cancel", "timeout")) {
+        var preparing = true
+        var attempts = 0
+        val unknown = GatewayRequestOutcomeUnknown("request timeout")
+        val lease =
+          GatewaySession.RequestLease("captured-gateway") { method, payload, timeoutMs, enqueue ->
+            assertEquals("chat.send", method)
+            assertEquals(params, payload)
+            assertEquals(321L, timeoutMs)
+            enqueue { attempts += 1 }
+            if (preparing) throw GatewayRequestRejected(startup)
+            if (ending == "timeout") throw unknown
+            "accepted"
+          }
+        val send = async { runCatching { lease.requestAwaitingStartup("chat.send", params, timeoutMs = 321) } }
+        runCurrent()
+        advanceTimeBy(300_001)
+        runCurrent()
+        assertFalse("Known startup refusals must retain the original caller beyond five minutes", send.isCompleted)
+        val refusedAttempts = attempts
+        assertTrue(refusedAttempts > 1)
+        preparing = false
+        if (ending == "cancel") send.cancel()
+        advanceUntilIdle()
+        when (ending) {
+          "cancel" -> assertTrue(send.isCancelled)
+          "timeout" -> assertEquals(unknown, send.await().exceptionOrNull())
+          else -> assertEquals("accepted", send.await().getOrThrow())
+        }
+        advanceTimeBy(300_001)
+        runCurrent()
+        assertEquals(refusedAttempts + if (ending == "cancel") 0 else 1, attempts)
+      }
+    }
+
+  @Test
+  fun startupAdmissionRetryRequiresTheClosedWireContract() {
+    val details = GatewayErrorDetails(null, false, null, reason = "startup-sidecars", method = "chat.send", retryable = true)
+    val startup = GatewaySession.ErrorShape("UNAVAILABLE", "Any display text", details, retryable = true)
+    assertEquals(500L, startup.startupRetryDelayMs("chat.send"))
+    assertEquals(100L, startup.copy(details = details.copy(retryAfterMs = -1)).startupRetryDelayMs("chat.send"))
+    assertEquals(2_000L, startup.copy(details = details.copy(retryAfterMs = Int.MAX_VALUE)).startupRetryDelayMs("chat.send"))
+    val unrelatedErrors =
+      listOf(
+        startup.copy(code = "FORBIDDEN"),
+        startup.copy(retryable = false),
+        startup.copy(details = null),
+        startup.copy(details = details.copy(reason = "other")),
+        startup.copy(details = details.copy(method = null)),
+        startup.copy(details = details.copy(method = "agent")),
+      )
+    for (error in unrelatedErrors) {
+      assertNull(error.startupRetryDelayMs("chat.send"))
+    }
+    assertNull(startup.startupRetryDelayMs("agent"))
+  }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun audioSendWaitsForAdmissionWithoutChangingExplicitRequestDeadlines() =
+    runBlocking {
+      val connected = CompletableDeferred<Unit>()
+      val issued = Channel<Pair<WebSocket, String>>(Channel.UNLIMITED)
+      val server =
+        startGatewayServer(json = Json) { socket, id, method ->
+          when (method) {
+            "connect" -> socket.send(connectResponseFrame(id))
+            "chat.send" -> issued.trySend(socket to id).getOrThrow()
+          }
+        }
+      val harness = createReconnectHarness(onConnected = { connected.complete(Unit) })
+      val scheduler = TestCoroutineScheduler()
+      val dispatcher = StandardTestDispatcher(scheduler)
+      val params = """{"attachments":[{"type":"file","mimeType":"audio/wav","fileName":"voice.wav","content":"abc"}]}"""
+      try {
+        connectSession(harness.session, server.port)
+        withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { connected.await() }
+        val send = async(dispatcher) { harness.session.requestDetailed("chat.send", params) }
+        scheduler.runCurrent()
+        withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { issued.receive() }
+        scheduler.advanceTimeBy(60_000)
+        scheduler.runCurrent()
+        assertFalse("Slow transcription must retain the original request", send.isCompleted)
+        send.cancel()
+        scheduler.runCurrent()
+        send.join()
+        assertTrue(send.isCancelled)
+
+        val bounded =
+          async(dispatcher) {
+            runCatching { harness.session.requestDetailed("chat.send", params, timeoutMs = 1200) }
+          }
+        scheduler.runCurrent()
+        withTimeout(LIFECYCLE_TEST_TIMEOUT_MS) { issued.receive() }
+        scheduler.advanceTimeBy(1200)
+        scheduler.runCurrent()
+        assertTrue(bounded.await().exceptionOrNull() is GatewayRequestOutcomeUnknown)
       } finally {
         shutdownReconnectHarness(harness, server)
       }
@@ -2442,7 +2829,7 @@ class GatewaySessionReconnectTest {
     onDisconnected: (String) -> Unit = {},
     deviceAuthStore: DeviceAuthTokenStore = ReconnectDeviceAuthStore(),
     onEvent: (String, String?) -> Unit = { _, _ -> },
-    onInvoke: suspend (GatewaySession.InvokeRequest) -> GatewaySession.InvokeResult = {
+    onInvoke: suspend (GatewayNodeInvokeRequest) -> GatewaySession.InvokeResult = {
       GatewaySession.InvokeResult.ok("""{"handled":true}""")
     },
     connectTimeoutMs: Long = 20_000,

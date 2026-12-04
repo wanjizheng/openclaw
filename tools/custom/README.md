@@ -119,7 +119,10 @@ custom plugin tarballs use managed npm-pack: installation; no registry fallback
 is allowed. Plugin install and Doctor receive
 OPENCLAW_SERVICE_REPAIR_POLICY=external and cannot activate services. Services
 must remain stopped through migration. Plugin installation uses the explicit
-package-swap phase. After both custom packages are verified, the final Doctor
+package-swap phase. If the new core rejects the previous config, Doctor first
+applies its config and state migrations in that phase while configured plugin
+repair is deferred. The migrated configuration must validate before plugin
+installation. After both custom packages are verified, the final Doctor
 runs with the native post-core-convergence marker, with Gateway activation and
 service repair forbidden. Ordinary catalog/readiness calls clear inherited
 update-phase markers. No second external Doctor handoff is required.

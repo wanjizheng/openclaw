@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   createServer,
   type IncomingMessage,
@@ -9,12 +9,25 @@ import { request as httpsRequest } from "node:https";
 import net from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { URL } from "node:url";
+import { promisify } from "node:util";
 import { isTruthyEnvValue } from "../infra/env.js";
+import { readJsonBodyWithLimit } from "../infra/http-body.js";
+import { formatHostForUrl } from "../infra/net/hostname.js";
+import { registerSecretValueForRedaction } from "../logging/secret-redaction-registry.js";
+import { truncateUtf8Prefix } from "../utils/utf8-truncate.js";
 import { ensureDebugProxyCa } from "./ca.js";
-import type { DebugProxySettings } from "./env.js";
-import { redactedCaptureHeaders } from "./header-redaction.js";
+import { DEBUG_PROXY_CHILD_CAPTURE_PATH } from "./child-transport.js";
+import { debugProxyCaptureWriteCommandSchema } from "./cli-contract.js";
+import { DEBUG_PROXY_CHILD_CAPTURE_USERNAME, type DebugProxySettings } from "./env.js";
+import {
+  type CaptureShortValueRedactor,
+  prepareCaptureRequestHeaders,
+  redactCaptureText,
+  redactedCaptureHeaders,
+} from "./header-redaction.js";
 import { reportCapturePersistenceFailure } from "./runtime-owner.js";
 import { acquireDebugProxyCaptureStoreAsync } from "./store.async.js";
+import type { DebugProxyCliStore } from "./store.types.js";
 import type { CaptureEventRecord } from "./types.js";
 
 const DEBUG_PROXY_DIRECT_CONNECT_OVERRIDE =
@@ -43,20 +56,12 @@ function assertDebugProxyDirectUpstreamAllowed(env: NodeJS.ProcessEnv = process.
   );
 }
 
-type DebugProxyServerHandle = {
-  proxyUrl: string;
-  stop: () => Promise<void>;
-};
-
 type ProxyCaptureEventInput = Omit<
   CaptureEventRecord,
   "sessionId" | "ts" | "sourceScope" | "sourceProcess"
 >;
 
-function parseConnectTarget(rawTarget: string | undefined): {
-  hostname: string;
-  port: number;
-} {
+function parseConnectTarget(rawTarget: string | undefined) {
   const trimmed = rawTarget?.trim() ?? "";
   if (!trimmed) {
     return { hostname: "127.0.0.1", port: 443 };
@@ -112,22 +117,29 @@ function appendBodyPreviewCapture(capture: BodyPreviewCapture, chunk: Buffer | s
   capture.previewBytes += slice.byteLength;
 }
 
-function finishBodyPreviewCapture(capture: BodyPreviewCapture): {
+function finishBodyPreviewCapture(
+  capture: BodyPreviewCapture,
+  redactShort?: CaptureShortValueRedactor,
+): {
   dataText: string;
   metaJson?: string;
 } {
+  const truncated = capture.totalBytes > capture.previewBytes;
+  // write() omits an incomplete trailing code point at the preview boundary.
+  const preview = new StringDecoder("utf8").write(
+    Buffer.concat(capture.chunks, capture.previewBytes),
+  );
+  const redacted = redactCaptureText(preview, redactShort, truncated);
   return {
-    // write(), unlike end(), omits an incomplete trailing code point introduced
-    // by the byte cap instead of injecting a replacement character into the preview.
-    dataText: new StringDecoder("utf8").write(Buffer.concat(capture.chunks, capture.previewBytes)),
-    metaJson:
-      capture.totalBytes > capture.previewBytes
-        ? JSON.stringify({
-            bodyBytes: capture.totalBytes,
-            capturePreviewBytes: CAPTURE_BODY_PREVIEW_BYTES,
-            captureTruncated: true,
-          })
-        : undefined,
+    dataText:
+      redacted === preview ? preview : truncateUtf8Prefix(redacted, CAPTURE_BODY_PREVIEW_BYTES),
+    metaJson: truncated
+      ? JSON.stringify({
+          bodyBytes: capture.totalBytes,
+          capturePreviewBytes: CAPTURE_BODY_PREVIEW_BYTES,
+          captureTruncated: true,
+        })
+      : undefined,
   };
 }
 
@@ -157,16 +169,81 @@ export async function startDebugProxyServer(params: {
   host?: string;
   port?: number;
   settings: DebugProxySettings;
-  env?: NodeJS.ProcessEnv;
-}): Promise<DebugProxyServerHandle> {
+  captureStore?: DebugProxyCliStore;
+}) {
   const settings = { ...params.settings };
-  const env = { ...(params.env ?? process.env) };
   await ensureDebugProxyCa(settings.certDir);
-  const lease = await acquireDebugProxyCaptureStoreAsync({ env });
+  const lease = params.captureStore
+    ? { store: params.captureStore, release: undefined }
+    : await acquireDebugProxyCaptureStoreAsync();
+  const store = lease.store;
+  const childSessionId = settings.sessionId;
+  const token = randomBytes(32).toString("base64url");
+  registerSecretValueForRedaction(token);
+  const expectedAuthorization = Buffer.from(`Bearer ${token}`);
+  let accepting = true;
+  const respond = (res: ServerResponse, code: number) => {
+    res.writeHead(code, { connection: "close" });
+    res.end();
+  };
+  const receiveChildCapture = async (req: IncomingMessage, res: ServerResponse) => {
+    const authorization = Buffer.from(req.headers.authorization ?? "");
+    if (
+      !accepting ||
+      req.method !== "POST" ||
+      authorization.length !== expectedAuthorization.length ||
+      !timingSafeEqual(authorization, expectedAuthorization)
+    ) {
+      req.resume();
+      respond(res, 403);
+      return;
+    }
+    const body = await readJsonBodyWithLimit(req, {
+      maxBytes: 32 * 1024 * 1024,
+      emptyObjectOnEmpty: false,
+    });
+    const parsed = body.ok ? debugProxyCaptureWriteCommandSchema.safeParse(body.value) : undefined;
+    if (!parsed?.success) {
+      respond(res, 400);
+      return;
+    }
+    const command = parsed.data;
+    const target =
+      command.type === "capture.upsertSession"
+        ? command.input.id
+        : command.type === "capture.recordEventWithPayload"
+          ? command.input.event.sessionId
+          : command.input.sessionId;
+    // The ephemeral parent-session capability is checked again after body preparation.
+    if (!accepting || target !== childSessionId || req.aborted) {
+      respond(res, 403);
+      return;
+    }
+    try {
+      switch (command.type) {
+        case "capture.upsertSession":
+          await store.upsertSession(command.input);
+          break;
+        case "capture.endSession":
+          await store.endSession(command.input.sessionId, command.input.endedAt);
+          break;
+        case "capture.recordEvent":
+          await store.recordEvent(command.input);
+          break;
+        case "capture.recordEventWithPayload":
+          await store.recordEventWithPayload(command.input.event, command.input.payload);
+          break;
+      }
+      respond(res, 204);
+    } catch (error) {
+      respond(res, 500);
+      throw error;
+    }
+  };
   const pending = new Set<Promise<void>>();
   const errors: unknown[] = [];
   const recordProxyEvent = (event: ProxyCaptureEventInput): Promise<void> => {
-    const operation = lease.store.recordEvent({
+    const operation = store.recordEvent({
       sessionId: settings.sessionId,
       ts: Date.now(),
       sourceScope: "openclaw",
@@ -186,6 +263,18 @@ export async function startDebugProxyServer(params: {
   const host = params.host?.trim() || "127.0.0.1";
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url === DEBUG_PROXY_CHILD_CAPTURE_PATH) {
+      const capture = receiveChildCapture(req, res);
+      pending.add(capture);
+      void capture.then(
+        () => pending.delete(capture),
+        (error: unknown) => {
+          pending.delete(capture);
+          reportCapturePersistenceFailure({ errors }, error);
+        },
+      );
+      return;
+    }
     void (async () => {
       const flowId = randomUUID();
       let target: URL;
@@ -231,6 +320,7 @@ export async function startDebugProxyServer(params: {
         return;
       }
       const requestCapture = createBodyPreviewCapture();
+      const { headers: requestHeaders, redactShort } = prepareCaptureRequestHeaders(req.headers);
       const upstream = (target.protocol === "https:" ? httpsRequest : httpRequest)(
         target,
         {
@@ -273,9 +363,9 @@ export async function startDebugProxyServer(params: {
             recordTargetEvent({
               direction: "inbound",
               kind: "response",
-              status: upstreamRes.statusCode ?? undefined,
-              headersJson: JSON.stringify(redactedCaptureHeaders(upstreamRes.headers)),
-              ...finishBodyPreviewCapture(responseCapture),
+              status: upstreamRes.statusCode,
+              headersJson: JSON.stringify(redactedCaptureHeaders(upstreamRes.headers, redactShort)),
+              ...finishBodyPreviewCapture(responseCapture, redactShort),
             });
           });
           res.on("error", handleDownstreamFailure);
@@ -329,8 +419,8 @@ export async function startDebugProxyServer(params: {
         recordTargetEvent({
           direction: "outbound",
           kind: "request",
-          headersJson: JSON.stringify(redactedCaptureHeaders(req.headers)),
-          ...finishBodyPreviewCapture(requestCapture),
+          headersJson: JSON.stringify(requestHeaders),
+          ...finishBodyPreviewCapture(requestCapture, redactShort),
         });
       });
       req.on("error", (error) => {
@@ -382,7 +472,7 @@ export async function startDebugProxyServer(params: {
     }
     recordConnectEvent({
       kind: "connect",
-      headersJson: JSON.stringify(redactedCaptureHeaders(req.headers)),
+      headersJson: JSON.stringify(prepareCaptureRequestHeaders(req.headers).headers),
     });
     try {
       assertDebugProxyDirectUpstreamAllowed();
@@ -451,27 +541,25 @@ export async function startDebugProxyServer(params: {
     if (!address || typeof address === "string") {
       throw new Error("Failed to resolve debug proxy server address");
     }
+    const proxyUrl = `http://${formatHostForUrl(host)}:${address.port}`;
+    const endpoint = new URL(proxyUrl);
+    endpoint.username = DEBUG_PROXY_CHILD_CAPTURE_USERNAME;
+    endpoint.password = token;
     let stopping: Promise<void> | undefined;
     return {
-      proxyUrl: `http://${host}:${address.port}`,
+      proxyUrl,
+      captureEnv: { OPENCLAW_DEBUG_PROXY_URL: endpoint.toString() },
       stop: () => {
         stopping ??= (async () => {
+          accepting = false;
           try {
-            await new Promise<void>((resolve, reject) => {
-              server.close((error) => {
-                if (error) {
-                  reject(error);
-                  return;
-                }
-                resolve();
-              });
-            });
+            await promisify(server.close.bind(server))();
           } catch (error) {
             errors.push(error);
           }
           await Promise.allSettled(pending);
           try {
-            await lease.release();
+            await lease.release?.();
           } catch (error) {
             errors.push(error);
           }
@@ -484,7 +572,7 @@ export async function startDebugProxyServer(params: {
     };
   } catch (error) {
     try {
-      await lease.release();
+      await lease.release?.();
     } catch (closeError) {
       throw new AggregateError([error, closeError], "Debug proxy capture startup failed.", {
         cause: closeError,

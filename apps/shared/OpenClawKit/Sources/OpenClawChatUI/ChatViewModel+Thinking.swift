@@ -23,10 +23,9 @@ extension OpenClawChatViewModel {
             ?? Self.normalizedThinkingLevel(thinkingLevel)
             ?? "off"
         let target = currentModelPatchTarget()
-        if acceptedThinkingLevelsByTarget[target] == nil {
+        if Self.normalizedThinkingLevel(acceptedSettingsPatchResultsByTarget[target]?.thinkingLevel) == nil {
             // Preserve the gateway-confirmed value across the whole queued lane.
             // Later optimistic selections must not become rollback truth.
-            acceptedThinkingLevelsByTarget[target] = acceptedBaseline
             acceptedPreferredThinkingLevelsByTarget[target] = preferredThinkingLevel
             let session = currentSessionEntry()
             acceptedSettingsPatchResultsByTarget[target] = OpenClawChatModelPatchResult(
@@ -45,22 +44,21 @@ extension OpenClawChatViewModel {
         thinkingLevel = next
         self.syncThinkingLevelOptions()
         self.updateCurrentSessionThinkingLevel(clearsOverride ? nil : next, sessionKey: sessionKey)
-        let settingsRequestID = reserveSessionSettingsRequest(for: target)
-        nextThinkingSelectionRequestID &+= 1
-        let requestID = nextThinkingSelectionRequestID
+        let requestID = reserveSessionSettingsRequest(for: target)
         latestThinkingSelectionRequestIDsByTarget[target] = requestID
         thinkingPreferenceRequests[requestID] = .pending(PreferenceState(
             level: next,
             isExplicit: !clearsOverride))
         self.reconcileThinkingPreferenceRequests()
-        enqueueSessionSettingsPatch(requestID: settingsRequestID, target: target) { [weak self] routeLease in
+        enqueueSessionSettingsPatch(requestID: requestID, target: target) { [weak self] routeLease in
             guard let self else { return }
+            var patchError: Error?
             do {
                 guard let routeLease else { throw OpenClawChatTransportSendError.notDispatched }
                 let patchResult = try await routeLease.patchSessionSettings(
-                    sessionKey: target.canonicalSessionKey,
-                    agentID: target.agentID,
-                    patch: OpenClawChatSessionSettingsPatch(
+                    target.canonicalSessionKey,
+                    target.agentID,
+                    OpenClawChatSessionSettingsPatch(
                         thinkingLevel: .some(clearsOverride ? nil : next)))
                 let acceptedLevel = Self.normalizedThinkingLevel(patchResult?.thinkingLevel) ?? next
                 let acceptedResult = self.mergedThinkingPatchSuccess(
@@ -71,68 +69,47 @@ extension OpenClawChatViewModel {
                 // a newer optimistic selection in the session row or picker.
                 self.lastSuccessfulSettingsPatchResultsByTarget[target] = acceptedResult
                 self.acceptedSettingsPatchResultsByTarget[target] = acceptedResult
-                self.acceptedThinkingLevelsByTarget[target] = acceptedLevel
                 self.acceptedPreferredThinkingLevelsByTarget[target] = acceptedLevel
                 self.acceptedExplicitThinkingPreferencesByTarget[target] = !clearsOverride
                 self.acceptedThinkingOverrideClearedByTarget[target] = clearsOverride
-                self.lastSuccessfulSettingsPatchRequestIDsByTarget[target] = settingsRequestID
+                self.lastSuccessfulSettingsPatchRequestIDsByTarget[target] = requestID
                 self.lastSuccessfulThinkingOverrideClearedByTarget[target] = clearsOverride
                 self.thinkingPreferenceRequests[requestID] = .succeeded(PreferenceState(
                     level: acceptedLevel,
                     isExplicit: !clearsOverride))
                 self.reconcileThinkingPreferenceRequests()
-                guard requestID == self.latestThinkingSelectionRequestIDsByTarget[target] else { return }
-                guard let state = self.modelControlState(for: target, originalSessionKey: sessionKey) else { return }
-                self.updateCurrentSessionThinkingLevel(
-                    clearsOverride ? nil : acceptedLevel,
-                    sessionKey: state.key,
-                    exactMatchOnly: state.exactMatchOnly)
-                if let thinkingLevels = acceptedResult.thinkingLevels {
-                    self.updateCurrentSessionThinkingLevels(
-                        thinkingLevels,
-                        sessionKey: state.key,
-                        exactMatchOnly: state.exactMatchOnly)
-                }
-                guard !state.exactMatchOnly else { return }
-                self.preferredThinkingLevel = acceptedLevel
-                self.thinkingLevel = acceptedLevel
-                self.prefersExplicitThinkingLevel = !clearsOverride
-                self.syncThinkingLevelOptions()
             } catch {
                 self.thinkingPreferenceRequests[requestID] = .failed
                 self.reconcileThinkingPreferenceRequests()
-                guard requestID == self.latestThinkingSelectionRequestIDsByTarget[target] else { return }
-                let rollbackResult = self.acceptedSettingsPatchResultsByTarget[target]
-                let rollbackLevel = self.acceptedThinkingLevelsByTarget[target]
-                    ?? Self.normalizedThinkingLevel(rollbackResult?.thinkingLevel)
-                    ?? acceptedBaseline
-                let rollbackPreferredLevel = self.acceptedPreferredThinkingLevelsByTarget[target]
-                    ?? rollbackLevel
-                let rollbackIsExplicit = self.acceptedExplicitThinkingPreferencesByTarget[target] ?? false
-                guard let state = self.modelControlState(for: target, originalSessionKey: sessionKey) else { return }
-                self.updateCurrentSessionThinkingLevel(
-                    self.acceptedThinkingOverrideClearedByTarget[target] == true ? nil : rollbackLevel,
-                    sessionKey: state.key,
-                    exactMatchOnly: state.exactMatchOnly)
-                if let thinkingLevels = rollbackResult?.thinkingLevels {
-                    self.updateCurrentSessionThinkingLevels(
-                        thinkingLevels,
-                        sessionKey: state.key,
-                        exactMatchOnly: state.exactMatchOnly)
-                }
-                guard !state.exactMatchOnly else { return }
-                self.prefersExplicitThinkingLevel = rollbackIsExplicit
-                self.preferredThinkingLevel = rollbackPreferredLevel
-                self.thinkingLevel = rollbackLevel
-                self.syncThinkingLevelOptions()
+                patchError = error
+            }
+            guard requestID == self.latestThinkingSelectionRequestIDsByTarget[target],
+                  let state = self.modelControlState(for: target, originalSessionKey: sessionKey)
+            else { return }
+            let acceptedResult = self.acceptedSettingsPatchResultsByTarget[target]
+            let acceptedLevel = Self.normalizedThinkingLevel(acceptedResult?.thinkingLevel)
+                ?? acceptedBaseline
+            let sessionLevel = self.acceptedThinkingOverrideClearedByTarget[target] == true ? nil : acceptedLevel
+            self.updateCurrentSessionThinkingLevel(
+                sessionLevel,
+                sessionKey: state.key,
+                exactMatchOnly: state.exactMatchOnly)
+            self.updateCurrentSessionThinkingLevels(
+                acceptedResult?.thinkingLevels,
+                sessionKey: state.key,
+                exactMatchOnly: state.exactMatchOnly)
+            guard !state.exactMatchOnly else { return }
+            self.prefersExplicitThinkingLevel = self.acceptedExplicitThinkingPreferencesByTarget[target] ?? false
+            self.preferredThinkingLevel = self.acceptedPreferredThinkingLevelsByTarget[target] ?? acceptedLevel
+            self.thinkingLevel = acceptedLevel
+            self.syncThinkingLevelOptions()
+            if let patchError {
                 // Option resolution may project the preferred value when it is
                 // supported. A rejection must still leave the applied state at
                 // the gateway-confirmed rollback value.
-                self.thinkingLevel = rollbackLevel
-                self.updateCurrentSessionThinkingLevel(
-                    self.acceptedThinkingOverrideClearedByTarget[target] == true ? nil : rollbackLevel,
-                    sessionKey: sessionKey)
-                self.errorText = error.localizedDescription
+                self.thinkingLevel = acceptedLevel
+                self.updateCurrentSessionThinkingLevel(sessionLevel, sessionKey: sessionKey)
+                self.errorText = patchError.localizedDescription
             }
         }
     }
@@ -175,16 +152,13 @@ extension OpenClawChatViewModel {
         self.thinkingPreferenceRequests.removeAll()
     }
 
-    func recordAuthoritativeInheritedThinkingPreference(_ level: String) {
-        self.confirmedThinkingPreference = PreferenceState(level: level, isExplicit: false)
-    }
-
     func updateCurrentSessionThinkingLevels(
-        _ thinkingLevels: [OpenClawChatThinkingLevelOption],
+        _ thinkingLevels: [OpenClawChatThinkingLevelOption]?,
         sessionKey: String,
         exactMatchOnly: Bool = false)
     {
-        guard let index = self.sessionIndexForModelState(sessionKey: sessionKey, exactMatchOnly: exactMatchOnly)
+        guard let thinkingLevels,
+              let index = self.sessionIndexForModelState(sessionKey: sessionKey, exactMatchOnly: exactMatchOnly)
         else { return }
         sessions[index].thinkingLevels = thinkingLevels
         sessions[index].thinkingOptions = thinkingLevels.map(\.label)
@@ -250,7 +224,7 @@ extension OpenClawChatViewModel {
         let profile = OpenClawChatThinkingProfile.resolve(
             session: session, defaults: self.sessionDefaults, model: modelChoice)
         let options = profile?.levels ?? []
-        if modelChoice?.reasoning == false ||
+        if Self.reasoningOptOutForcesOff(modelChoice, options: options) ||
             (!options.isEmpty && options.allSatisfy { $0.id == "off" })
         {
             return "off"
@@ -264,7 +238,8 @@ extension OpenClawChatViewModel {
         return Self.normalizedThinkingLevel(
             storedLevel,
             options: options,
-            fallback: session?.thinkingLevel) ?? storedLevel
+            fallback: session?.thinkingLevel,
+            defaultLevel: profile?.defaultLevel) ?? storedLevel
     }
 
     func syncThinkingLevelOptions() {
@@ -273,7 +248,8 @@ extension OpenClawChatViewModel {
         let profile = OpenClawChatThinkingProfile.resolve(
             session: currentSession, defaults: self.sessionDefaults, model: modelChoice)
         let options = profile?.levels ?? []
-        showsThinkingPicker = options.contains { $0.id != "off" } && modelChoice?.reasoning != false
+        showsThinkingPicker = options.contains { $0.id != "off" } &&
+            !Self.reasoningOptOutForcesOff(modelChoice, options: options)
         let target = currentModelPatchTarget()
         let preferredLevel = self.prefersExplicitThinkingLevel
             ? self.preferredThinkingLevel
@@ -283,7 +259,8 @@ extension OpenClawChatViewModel {
             Self.normalizedThinkingLevel(
                 preferredLevel,
                 options: options,
-                fallback: currentSession?.thinkingLevel)
+                fallback: currentSession?.thinkingLevel,
+                defaultLevel: profile?.defaultLevel)
         } else {
             self.thinkingLevelWithoutGatewayMetadata(
                 preferredLevel,
@@ -295,6 +272,16 @@ extension OpenClawChatViewModel {
             self.thinkingLevel = current
         }
         thinkingLevelOptions = options
+    }
+
+    /// A catalog `reasoning: false` row gates thinking to Off only when the Gateway's
+    /// thinking levels include Off. Runtimes with mandatory thinking (Claude CLI) keep
+    /// the opt-out on the row but advertise no Off level, and reject an Off override.
+    private static func reasoningOptOutForcesOff(
+        _ modelChoice: OpenClawChatModelChoice?,
+        options: [OpenClawChatThinkingLevelOption]) -> Bool
+    {
+        modelChoice?.reasoning == false && (options.isEmpty || options.contains { $0.id == "off" })
     }
 
     private func thinkingLevelWithoutGatewayMetadata(
@@ -392,16 +379,22 @@ extension OpenClawChatViewModel {
     static func normalizedThinkingLevel(
         _ level: String?,
         options: [OpenClawChatThinkingLevelOption],
-        fallback: String? = nil) -> String?
+        fallback: String? = nil,
+        defaultLevel: String? = nil) -> String?
     {
         guard let normalized = normalizedThinkingLevel(level) else { return nil }
-        guard normalized == "ultra" else { return normalized }
+        guard normalized == "off" || normalized == "ultra" else { return normalized }
         let advertised = options.compactMap { self.normalizedThinkingLevel($0.id) }
-        if advertised.contains("ultra") {
-            return "ultra"
-        }
+        if advertised.contains(normalized) { return normalized }
         if let fallback = normalizedThinkingLevel(fallback), advertised.contains(fallback) {
             return fallback
+        }
+        // A fresh chat stores Off before it receives the Gateway's mandatory levels.
+        if normalized == "off" {
+            if let defaultLevel = normalizedThinkingLevel(defaultLevel), advertised.contains(defaultLevel) {
+                return defaultLevel
+            }
+            return advertised.first ?? normalized
         }
         return advertised
             .filter { $0 != "off" }

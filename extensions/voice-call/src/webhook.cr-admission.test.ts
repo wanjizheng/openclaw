@@ -4,7 +4,7 @@ import { createTestPluginServiceScheduler } from "openclaw/plugin-sdk/plugin-tes
 import type { RealtimeTranscriptionProviderPlugin } from "openclaw/plugin-sdk/realtime-transcription";
 import { WebSocket } from "openclaw/plugin-sdk/websocket-runtime";
 import { describe, expect, it, vi } from "vitest";
-import { VoiceCallConfigSchema } from "./config.js";
+import { normalizeVoiceCallConfig } from "./config.js";
 import type { CallManager } from "./manager.js";
 import { TwilioProvider } from "./providers/twilio.js";
 import { CallRecordSchema, type NormalizedEvent } from "./types.js";
@@ -36,7 +36,7 @@ async function fixture() {
   const auth = "synthetic-admission-token";
   const publicUrl = "https://relay.example.test/voice/webhook";
   const scheduler = createTestPluginServiceScheduler();
-  const config = VoiceCallConfigSchema.parse({
+  const config = normalizeVoiceCallConfig({
     provider: "twilio",
     inboundPolicy: "open",
     serve: { port: 1, bind: "127.0.0.1", path: "/voice/webhook" },

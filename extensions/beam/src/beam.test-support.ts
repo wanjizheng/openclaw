@@ -1,40 +1,137 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import type { GatewayRequestAuthorityV1 } from "openclaw/plugin-sdk/gateway-request-authority";
+import type { OpenClawPluginServiceContextV2 } from "openclaw/plugin-sdk/plugin-entry";
 import type { PluginRuntime } from "openclaw/plugin-sdk/plugin-runtime";
+import {
+  createPluginStateKeyedStoreV2ForTests,
+  resetPluginStateStoreForTests,
+} from "openclaw/plugin-sdk/plugin-state-test-runtime";
 import { createTestPluginServiceScheduler } from "openclaw/plugin-sdk/plugin-test-api";
 import type {
   SessionCatalogHost,
   SessionCatalogTranscriptItem,
 } from "openclaw/plugin-sdk/session-catalog";
-import type { ActiveSessionCatalog } from "openclaw/plugin-sdk/session-catalog-runtime";
-import { vi } from "vitest";
+import * as sessionCatalogRuntime from "openclaw/plugin-sdk/session-catalog-runtime";
+import { closeOpenClawStateDatabaseAsync } from "openclaw/plugin-sdk/sqlite-runtime-testing";
+import { createOpenClawTestState } from "openclaw/plugin-sdk/test-state";
+import { afterEach, assert, vi } from "vitest";
+import { createBeamRequestHandler } from "./http.js";
 import { createBeamMirrorRunner } from "./mirror.js";
+import { createBeamStore, type BeamStore } from "./store.js";
+import {
+  BEAM_MAX_SESSIONS,
+  BEAM_RETENTION_MS,
+  type BeamStoredSession,
+  type BeamUpload,
+} from "./types.js";
+
+afterEach(() => vi.restoreAllMocks());
+export function beamTestAuthority(
+  overrides: Partial<GatewayRequestAuthorityV1> = {},
+): GatewayRequestAuthorityV1 {
+  return {
+    clientIp: "127.0.0.1",
+    scopes: ["operator.write"],
+    assertCurrent() {},
+    async revalidate() {},
+    ...overrides,
+  };
+}
+export function beamTestHandler(
+  store: BeamStore,
+  options: Partial<Parameters<typeof createBeamRequestHandler>[0]> = {},
+  failureStatus = 500,
+) {
+  const handler = createBeamRequestHandler({
+    resolveAuthority: beamTestAuthority,
+    resolveControlUiBasePath: () => undefined,
+    ...options,
+    store,
+  });
+  return (req: IncomingMessage, res: ServerResponse) => {
+    void handler(req, res).catch((error: unknown) => {
+      if (!res.writableEnded) {
+        res.statusCode = failureStatus;
+        res.end(error instanceof Error ? error.message : "test handler failed");
+      }
+    });
+  };
+}
+
+export async function persistentBeamTestStore() {
+  resetPluginStateStoreForTests();
+  const state = await createOpenClawTestState({ label: "beam-store" });
+  const env = state.env;
+  const keyedStore = createPluginStateKeyedStoreV2ForTests<BeamStoredSession>(
+    "beam",
+    {
+      namespace: "sessions",
+      maxEntries: BEAM_MAX_SESSIONS,
+      overflowPolicy: "evict-oldest",
+      defaultTtlMs: BEAM_RETENTION_MS,
+      env,
+    },
+    { assertCurrent() {} },
+  );
+  const handoffStore = createPluginStateKeyedStoreV2ForTests<BeamStoredSession>(
+    "beam",
+    { namespace: "handoffs", retention: "retained", env },
+    { assertCurrent() {} },
+  );
+  const store = createBeamStore({
+    state: {
+      openKeyedStoreV2: ({ namespace }: { namespace: string }) =>
+        namespace === "handoffs" ? handoffStore : keyedStore,
+    },
+  } as unknown as PluginRuntime);
+  const close = async () => {
+    await closeOpenClawStateDatabaseAsync();
+    resetPluginStateStoreForTests();
+    await state.cleanup();
+  };
+  return { keyedStore, handoffStore, store, close };
+}
 
 export const beamTestNow = Date.parse("2026-07-27T12:00:00.000Z");
-export const beamTestLogger = { warn: () => {}, info: () => {}, error: () => {} };
+const beamTestLogger = { warn: () => {}, info: () => {}, error: () => {} };
+export function beamTestServiceContext(): OpenClawPluginServiceContextV2 {
+  return {
+    config: {},
+    stateDir: "/unused",
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    scheduler: createTestPluginServiceScheduler(),
+  };
+}
+
+export function beamTestBarrier() {
+  const started = createDeferred<void>();
+  const release = createDeferred<void>();
+  const run = vi.fn(async () => {
+    started.resolve();
+    await release.promise;
+  });
+  return { started: started.promise, release: release.resolve, run };
+}
+
 export type BeamTestSession = {
   threadId: string;
+  sourceHomeId?: string;
+  exportPolicy?: SessionCatalogHost["sessions"][number]["exportPolicy"] | null;
   name?: string;
   modelProvider?: string;
   recencyAt: number;
 };
+export const beamTestSessions = (ids: string[], recencyAt = beamTestNow): BeamTestSession[] =>
+  ids.map((threadId) => ({ threadId, recencyAt }));
 
 export function beamTestMirrorConfig(overrides: Record<string, unknown> = {}) {
-  return {
-    plugins: {
-      entries: {
-        beam: {
-          enabled: true,
-          config: {
-            mirror: {
-              endpoint: "https://team.example/api/v1/beam/sessions",
-              catalogs: ["claude", "codex", "beam"],
-              ...overrides,
-            },
-          },
-        },
-      },
-    },
+  const mirror = {
+    endpoint: "https://team.example/api/v1/beam/sessions",
+    catalogs: ["claude", "codex", "beam"],
+    ...overrides,
   };
+  return { plugins: { entries: { beam: { enabled: true, config: { mirror } } } } };
 }
 
 export function createBeamTestRuntime(config: unknown): PluginRuntime {
@@ -48,11 +145,12 @@ export function createBeamTestCatalog(
     items?: SessionCatalogTranscriptItem[] | ((threadId: string) => SessionCatalogTranscriptItem[]);
     hostCursor?: string;
     hostKind?: SessionCatalogHost["kind"];
+    hostId?: string;
     onList?: () => unknown;
-    onRead?: (threadId: string) => unknown;
+    onRead?: (threadId: string, sourceHomeId?: string, agentId?: string) => unknown;
     processHomeFallbackAllowed?: boolean;
   } = {},
-): ActiveSessionCatalog {
+): sessionCatalogRuntime.ActiveSessionCatalog {
   const id = params.id ?? "claude";
   return {
     pluginId: id,
@@ -64,19 +162,26 @@ export function createBeamTestCatalog(
       const sessions = typeof params.sessions === "function" ? params.sessions() : params.sessions;
       return [
         {
-          hostId: "gateway:local",
+          hostId: params.hostId ?? "gateway:local",
           label: "Local",
           kind: params.hostKind ?? "gateway",
           connected: true,
           ...(params.hostCursor ? { nextCursor: params.hostCursor } : {}),
           sessions: (sessions ?? [{ threadId: "t1", recencyAt: beamTestNow }]).map((session) => ({
             threadId: session.threadId,
+            sourceHomeId: session.sourceHomeId,
+            exportPolicy:
+              session.exportPolicy === null
+                ? undefined
+                : (session.exportPolicy ?? {
+                    origin: "native-local",
+                    automatic: true,
+                    stableHostThreadIdentity: true,
+                  }),
             name: session.name,
             modelProvider: session.modelProvider,
             recencyAt: session.recencyAt,
             status: "stored",
-            createdAt: beamTestNow - 60_000,
-            updatedAt: session.recencyAt,
             archived: false,
             canContinue: false,
             canArchive: false,
@@ -84,8 +189,8 @@ export function createBeamTestCatalog(
         },
       ];
     },
-    read: async ({ hostId, threadId }) => {
-      await params.onRead?.(threadId);
+    read: async ({ hostId, threadId, sourceHomeId, agentId }) => {
+      await params.onRead?.(threadId, sourceHomeId, agentId);
       const items = typeof params.items === "function" ? params.items(threadId) : params.items;
       return {
         hostId,
@@ -100,11 +205,15 @@ export function createBeamTestCatalog(
   };
 }
 
-type RunnerOptions = Parameters<typeof createBeamMirrorRunner>[0];
+type RunnerOptions = Parameters<typeof createBeamMirrorRunner>[0] & {
+  listCatalogs?: () => sessionCatalogRuntime.ActiveSessionCatalog[];
+};
 export function createBeamTestRunner({
   endpoint,
+  listCatalogs = () => [createBeamTestCatalog()],
   ...options
-}: Pick<RunnerOptions, "listCatalogs"> & Partial<RunnerOptions> & { endpoint?: string }) {
+}: Partial<RunnerOptions> & { endpoint?: string } = {}) {
+  vi.spyOn(sessionCatalogRuntime, "listActiveSessionCatalogs").mockImplementation(listCatalogs);
   return createBeamMirrorRunner({
     runtime: createBeamTestRuntime(beamTestMirrorConfig(endpoint ? { endpoint } : {})),
     logger: beamTestLogger,
@@ -117,22 +226,40 @@ export function createBeamTestRunner({
 export function createScheduledBeamTestRunner(options: Parameters<typeof createBeamTestRunner>[0]) {
   const scheduler = createTestPluginServiceScheduler();
   const runner = createBeamTestRunner({ ...options, signal: scheduler.signal });
-  const settled = createDeferred<void>();
-  scheduler.schedule({
-    id: "mirror",
-    delayMs: 0,
-    everyMs: 30_000,
-    run: async () => {
-      try {
-        await runner.tick();
-      } finally {
-        settled.resolve();
-      }
-    },
-  });
+  scheduler.schedule({ id: "mirror", delayMs: 0, everyMs: 30_000, run: runner.tick });
+  return { tick: () => vi.advanceTimersByTimeAsync(0), stop: scheduler.stop };
+}
+
+export function beamMirrorTestFixture() {
+  const sent: Array<{ auth?: string; payload: BeamUpload }> = [];
+  const warnings: string[] = [];
+  const logger = { warn: (message: string) => warnings.push(message), info: () => {} };
+  const options = (
+    catalog: Parameters<typeof createBeamTestCatalog>[0] = {},
+    overrides: Partial<Parameters<typeof createBeamTestRunner>[0]> = {},
+    response: {
+      status?: (payload: BeamUpload) => number;
+      cancel?: () => void | Promise<void>;
+    } = {},
+  ) => {
+    const testCatalog = createBeamTestCatalog(catalog);
+    const fetchFn = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      assert(typeof init?.body === "string", "expected Beam JSON request body");
+      const payload = JSON.parse(init.body) as BeamUpload;
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      sent.push({ payload, ...(headers.Authorization ? { auth: headers.Authorization } : {}) });
+      const body = response.cancel
+        ? new ReadableStream<Uint8Array>({ cancel: response.cancel })
+        : "{}";
+      return new Response(body, { status: response.status?.(payload) ?? 200 });
+    });
+    vi.stubGlobal("fetch", fetchFn);
+    return { logger, listCatalogs: () => [testCatalog], ...overrides };
+  };
   return {
-    tick: () => vi.advanceTimersByTimeAsync(0),
-    stop: scheduler.stop,
-    settled: settled.promise,
+    sent,
+    warnings,
+    logger,
+    runner: (...args: Parameters<typeof options>) => createBeamTestRunner(options(...args)),
   };
 }

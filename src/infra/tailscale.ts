@@ -1,6 +1,7 @@
 import { fork } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { createAsyncLock } from "@openclaw/fs-safe/advanced";
 import {
   asDateTimestampMs,
   resolveExpiresAtMsFromDurationMs,
@@ -10,11 +11,13 @@ import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
 } from "@openclaw/normalization-core/string-coerce";
+import { raceWithTimeout } from "../../packages/retry/src/index.js";
 import { runExec } from "../process/exec.js";
 import { signalProcessTree } from "../process/kill-tree.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { settlesWithin } from "../shared/settle-within.js";
 import { extractTailscaleServeGatewayUrls } from "../shared/tailscale-status.js";
+import { assertChildRuntimeAvailable, observeChildRuntime } from "./child-runtime-viability.js";
 import { isVitestRuntimeEnv } from "./env.js";
 import { toErrorObject } from "./errors.js";
 import { resolveExecutableFromPathEnv } from "./executable-path.js";
@@ -59,7 +62,7 @@ function tailnetHostnameFromStatus(parsed: Record<string, unknown>): string {
   throw new Error("Could not determine Tailscale DNS or IP");
 }
 
-export async function findTailscaleBinary(): Promise<string | null> {
+export async function findTailscaleBinary(platform = process.platform): Promise<string | null> {
   const checkBinary = async (filePath: string): Promise<boolean> => {
     if (!filePath || !existsSync(filePath)) {
       return false;
@@ -85,15 +88,16 @@ export async function findTailscaleBinary(): Promise<string | null> {
     if (fromPath && (await checkBinary(fromPath))) {
       return fromPath;
     }
-  } catch {
-    // PATH lookup failed, continue
-  }
+  } catch {}
 
   const macAppPath = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
   if (await checkBinary(macAppPath)) {
     return macAppPath;
   }
 
+  if (platform !== "darwin") {
+    return null;
+  }
   try {
     const { stdout } = await runExec("locate", ["Tailscale.app"]);
     const candidates = stdout
@@ -105,9 +109,7 @@ export async function findTailscaleBinary(): Promise<string | null> {
         return candidate;
       }
     }
-  } catch {
-    // locate failed, continue
-  }
+  } catch {}
 
   return null;
 }
@@ -125,7 +127,7 @@ export async function getTailnetHostname(exec: typeof runExec = runExec, detecte
     try {
       const { stdout } = await exec(candidate, ["status", "--json"], {
         timeoutMs: 5000,
-        maxBuffer: 400_000,
+        maxBuffer: 16 * 1024 * 1024,
       });
       return tailnetHostnameFromStatus(stdout ? parsePossiblyNoisyJsonObject(stdout) : {});
     } catch (err) {
@@ -157,23 +159,14 @@ async function getTailscaleBinary(): Promise<string> {
 }
 
 export type TailscaleRouteClaim = {
-  exited: Promise<void>;
+  exited: Promise<string>;
   isActive: () => boolean;
   stop: () => Promise<void>;
 };
 
 // Foreground startups replace the daemon's shared Serve config using an ETag.
 // Serialize our starts and owned stops, not the lifetime of each claim.
-let tailscaleRouteOperation: Promise<void> = Promise.resolve();
-
-function serializeTailscaleRouteOperation<T>(operation: () => Promise<T>): Promise<T> {
-  const result = tailscaleRouteOperation.then(operation);
-  tailscaleRouteOperation = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  return result;
-}
+const serializeTailscaleRouteOperation = createAsyncLock();
 
 type TailscaleRouteOwnerFailure = Pick<
   Extract<TailscaleRouteOwnerMessage, { type: "failed" }>,
@@ -186,20 +179,19 @@ function routeClaimError(
   mode: "serve" | "funnel",
   startupDeadlineExpired: boolean,
 ): Error {
+  const output = `${message.stderr}\n${message.stdout}`;
   if (
     mode === "serve" &&
     (message.code !== null || startupDeadlineExpired) &&
     // Serve can exit zero or wait for policy enablement until our deadline stops it.
     // Inspect its final output after retirement; additional diagnostics stay fatal.
     /^\s*Serve is not enabled on your tailnet\.(?:\s+(?:To enable, visit:\s+)?https:\/\/\S+)?\s*$/u.test(
-      `${message.stderr}\n${message.stdout}`,
+      output,
     )
   ) {
     return new TailscaleServeDisabledError();
   }
-  const conflict = /listener already exists for port (\d+)/i.exec(
-    `${message.stderr}\n${message.stdout}`,
-  );
+  const conflict = /listener already exists for port (\d+)/i.exec(output);
   if (conflict) {
     return new TailscaleRouteOwnershipConflictError(Number(conflict[1]), serveStatus);
   }
@@ -220,95 +212,110 @@ async function startTailscaleRouteOwner(
   signal?.throwIfAborted();
   const workerUrl = resolveRuntimeWorkerUrl(runtimeProcessEntrypoints.tailscaleRouteOwner);
   const execArgv = workerUrl.pathname.endsWith(".ts") ? ["--import", "tsx"] : undefined;
+  assertChildRuntimeAvailable();
   const worker = fork(
     fileURLToPath(workerUrl),
     [TAILSCALE_ROUTE_OWNER_ARG, JSON.stringify({ argv })],
     {
       execArgv,
       detached: process.platform !== "win32",
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
     },
   );
+  const runtimeFailure = observeChildRuntime(worker);
   let routePid: number | undefined;
   let ready = false;
   let active = false;
   let stopping = false;
   let failure: Error | undefined;
   let stopFailure: Error | undefined;
-  const { promise: exited, resolve: resolveExit } = createDeferredCore();
+  let cliCode: number | null | undefined;
+  let diagnosis: Promise<void> | undefined;
+  const { promise: exited, resolve: resolveExit } = createDeferredCore<string>();
 
   let startupDeadlineExpired = false;
-  const startup = new Promise<void>((resolve, reject) => {
-    const settle = (error?: Error) => {
-      clearTimeout(startupTimer);
-      signal?.removeEventListener("abort", onAbort);
-      if (error === undefined) {
-        resolve();
-      } else {
-        reject(error);
-      }
-    };
-    const onAbort = () => settle(toErrorObject(signal?.reason, "Tailscale route claim aborted"));
-    const startupTimer = setTimeout(() => {
+  const startup = raceWithTimeout(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        worker.on("message", (message: unknown) => {
+          const event = readRecord(message);
+          if (!event) {
+            return;
+          }
+          if (event.type === "spawned") {
+            if (typeof event.pid !== "number") {
+              return;
+            }
+            routePid = event.pid;
+          } else if (event.type === "ready") {
+            ready = true;
+            active = true;
+            resolve();
+          } else if (event.type === "stop-failed" && typeof event.message === "string") {
+            stopFailure = new Error(event.message);
+          } else if (event.type === "failed") {
+            if (
+              (event.code !== null && typeof event.code !== "number") ||
+              typeof event.stdout !== "string" ||
+              typeof event.stderr !== "string"
+            ) {
+              return;
+            }
+            cliCode = event.code;
+            failure = routeClaimError(
+              {
+                code: event.code,
+                stdout: event.stdout,
+                stderr: event.stderr,
+              },
+              serveStatus,
+              mode,
+              startupDeadlineExpired,
+            );
+            if (!ready) {
+              reject(failure);
+            }
+          }
+        });
+        worker.once("error", (error) => {
+          failure = toErrorObject(error, "Tailscale route owner failed");
+          // Failed exec has no process to stop; close publishes its runtime diagnosis.
+          if (worker.pid !== undefined) {
+            reject(failure);
+          }
+        });
+        worker.once("close", (code, exitSignal) => {
+          active = false;
+          const reason = exitSignal ? `signal ${exitSignal}` : `code ${code ?? "unknown"}`;
+          diagnosis = runtimeFailure()
+            .catch((error: unknown) =>
+              failure
+                ? new AggregateError([failure, error], "Tailscale runtime diagnosis failed", {
+                    cause: failure,
+                  })
+                : toErrorObject(error, "Tailscale runtime diagnosis failed"),
+            )
+            .then((runtimeError) => {
+              failure = runtimeError ?? failure;
+              if (!ready) {
+                reject(
+                  failure ?? new Error(`Tailscale route owner exited before readiness (${reason})`),
+                );
+              }
+            });
+          // Physical completion ends cleanup escalation even while diagnosis waits on I/O.
+          resolveExit(
+            `worker ${reason}${cliCode !== undefined ? `; CLI code ${cliCode ?? "unknown"}` : ""}`,
+          );
+        });
+      }),
+    TAILSCALE_ROUTE_START_TIMEOUT_MS,
+    () => {
       startupDeadlineExpired = true;
-      settle(new Error("Tailscale route claim did not become ready within 15 seconds"));
-    }, TAILSCALE_ROUTE_START_TIMEOUT_MS);
-    startupTimer.unref?.();
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    worker.on("message", (message: unknown) => {
-      const event = readRecord(message);
-      if (!event) {
-        return;
-      }
-      if (event.type === "spawned") {
-        if (typeof event.pid !== "number") {
-          return;
-        }
-        routePid = event.pid;
-      } else if (event.type === "ready") {
-        ready = true;
-        active = true;
-        settle();
-      } else if (event.type === "stop-failed" && typeof event.message === "string") {
-        stopFailure = new Error(event.message);
-      } else if (event.type === "failed") {
-        if (
-          (event.code !== null && typeof event.code !== "number") ||
-          typeof event.stdout !== "string" ||
-          typeof event.stderr !== "string"
-        ) {
-          return;
-        }
-        failure = routeClaimError(
-          {
-            code: event.code,
-            stdout: event.stdout,
-            stderr: event.stderr,
-          },
-          serveStatus,
-          mode,
-          startupDeadlineExpired,
-        );
-        if (!ready) {
-          settle(failure);
-        }
-      }
-    });
-    worker.once("error", (error) => settle(toErrorObject(error, "Tailscale route owner failed")));
-    worker.once("exit", (code, exitSignal) => {
-      active = false;
-      resolveExit();
-      if (!ready) {
-        settle(
-          failure ??
-            new Error(
-              `Tailscale route owner exited before readiness (${exitSignal ? `signal ${exitSignal}` : `code ${code ?? "unknown"}`})`,
-            ),
-        );
-      }
-    });
-  });
+      throw new Error("Tailscale route claim did not become ready within 15 seconds");
+    },
+    { ref: false, signal, onAbort: (aborted) => aborted.throwIfAborted() },
+  );
 
   const stop = async () => {
     if (stopping) {
@@ -353,6 +360,7 @@ async function startTailscaleRouteOwner(
         { cause: cleanupError },
       );
     }
+    await diagnosis;
     signal?.throwIfAborted();
     throw failure ?? error;
   }
@@ -432,7 +440,13 @@ async function claimTailscaleRouteOwned(
         maxBuffer: 400_000,
         signal: params.signal,
       }).finally(() => params.signal?.throwIfAborted());
-    await waitForTailscaleBackendReady({ bin, prefix, info, signal: params.signal });
+    await waitForTailscaleBackendReady({
+      bin,
+      prefix,
+      info,
+      signal: params.signal,
+      managedMode: mode,
+    });
     assertCurrent();
     const { stdout } = await exec(["serve", "status", "--json"]);
     const routes =
@@ -505,7 +519,7 @@ export async function getTailnetHostnameAfterServe(
     async () => {
       const { stdout } = await exec(candidate, ["status", "--json"], {
         timeoutMs: 5000,
-        maxBuffer: 400_000,
+        maxBuffer: 16 * 1024 * 1024,
         // Hostname discovery is best-effort. Avoid scary command-failure logs while the
         // local daemon settles after Serve configuration.
         logOutput: false,
@@ -569,12 +583,9 @@ function isPermissionDeniedError(err: unknown): boolean {
   );
 }
 
-export async function hasTailscaleFunnelRouteForPort(
-  port: number,
-  exec: typeof runExec = runExec,
-): Promise<boolean> {
+export async function hasTailscaleFunnelRouteForPort(port: number): Promise<boolean> {
   const tailscaleBin = await getTailscaleBinary();
-  const { stdout } = await exec(tailscaleBin, ["funnel", "status", "--json"], {
+  const { stdout } = await runExec(tailscaleBin, ["funnel", "status", "--json"], {
     maxBuffer: 200_000,
     timeoutMs: 5_000,
   });
@@ -669,8 +680,7 @@ function readCachedWhois(ip: string, now: number): TailscaleWhoisIdentity | null
   if (!cached) {
     return undefined;
   }
-  const expiresAt = asDateTimestampMs(cached.expiresAt);
-  if (expiresAt === undefined || expiresAt <= validNow) {
+  if (cached.expiresAt <= validNow) {
     whoisCache.delete(ip);
     return undefined;
   }

@@ -230,7 +230,7 @@ export function removeLegacyUpdateCompatChunks(packageRoot, expectedMissingChunk
   return removed;
 }
 
-function futureFixtureVersion(sourceVersion, sequence) {
+export function futureFixtureVersion(sourceVersion, sequence) {
   if (!Number.isSafeInteger(sequence) || sequence < 0 || sequence > 9) {
     throw new Error("future fixture sequence must be an integer from 0 to 9");
   }
@@ -350,11 +350,16 @@ function packTransformedFixture(candidateTarball, outputTarball, transform) {
   }
 }
 
-export function packFirstHopUpdateFixture(candidateTarball, outputTarball, sequence = 0) {
+export function packFirstHopUpdateFixture(
+  candidateTarball,
+  outputTarball,
+  sequence = 0,
+  targetVersion = "",
+) {
   return {
     method: "candidate-same-schema-first-hop-fixture",
     ...packTransformedFixture(candidateTarball, outputTarball, (root, sourceVersion) => {
-      stampFixtureVersion(root, futureFixtureVersion(sourceVersion, sequence));
+      stampFixtureVersion(root, targetVersion || futureFixtureVersion(sourceVersion, sequence));
     }),
   };
 }
@@ -368,18 +373,67 @@ function packNegativeUpdateFixture(candidateTarball, outputTarball, expectedMiss
   };
 }
 
+/**
+ * A same-schema future fixture whose post-activation Doctor worker fails against
+ * `stateDir`. Rehearsal runs the `doctor` command on copied state, so only the
+ * Doctor that runs after activation fails, which must roll the activation back.
+ */
+export function packFailingDoctorUpdateFixture(
+  candidateTarball,
+  outputTarball,
+  stateDir,
+  sequence = 0,
+) {
+  return {
+    method: "candidate-failing-post-activation-doctor-fixture",
+    ...packTransformedFixture(candidateTarball, outputTarball, (root, sourceVersion) => {
+      stampFixtureVersion(root, futureFixtureVersion(sourceVersion, sequence));
+      prependPostActivationDoctor(
+        root,
+        stateDir,
+        `process.stderr.write("fixture: post-activation Doctor fails\\n"); process.exit(1);`,
+      );
+    }),
+  };
+}
+
+/** Rehearsal runs `doctor` on copied state, so only the post-activation Doctor runs `body`. */
+function prependPostActivationDoctor(root, stateDir, body) {
+  const relative = "dist/infra/update-migrated-finalize.worker.js";
+  const worker = path.join(root, relative);
+  fs.writeFileSync(
+    worker,
+    `if (process.argv.includes("--doctor") && process.env.OPENCLAW_STATE_DIR === ${JSON.stringify(stateDir)}) { ${body} }\n${fs.readFileSync(worker, "utf8")}`,
+  );
+  const bytes = fs.readFileSync(worker);
+  updateFixtureContentInventory(resolveFixturePaths(root), (entries) =>
+    entries.map((entry) =>
+      entry.path === relative
+        ? createPackageDistContentInventoryEntry(
+            entry.path,
+            {
+              bytes: bytes.byteLength,
+              digest: createHash("sha256").update(bytes).digest("hex"),
+            },
+            fs.statSync(worker).mode,
+          )
+        : entry,
+    ),
+  );
+}
+
 export function packFutureUpdateFixture(candidateTarball, outputTarball, sequence = 0) {
   return {
     method: "candidate-same-schema-self-update-fixture",
-    ...packTransformedFixture(candidateTarball, outputTarball, (root) => {
-      return markFutureUpdateFixture(root, sequence);
-    }),
+    ...packTransformedFixture(candidateTarball, outputTarball, (root) =>
+      markFutureUpdateFixture(root, sequence),
+    ),
   };
 }
 
 export function packUnsupportedAdmissionFixture(candidateTarball, outputTarball, sequence = 0) {
   return {
-    method: "candidate-without-admission-marker-fixture",
+    method: "candidate-without-update-admission-fixture",
     ...packTransformedFixture(candidateTarball, outputTarball, (root, sourceVersion) => {
       const manifestPath = path.join(root, "package.json");
       const manifest = readJson(manifestPath);
@@ -388,35 +442,73 @@ export function packUnsupportedAdmissionFixture(candidateTarball, outputTarball,
       }
       delete manifest.openclaw.updateAdmissionProtocol;
       writeJson(manifestPath, manifest);
+      // Frozen legacy updaters use the marker. The release-aware updater checks
+      // for candidate-side command modules instead and refuses this target.
+      const paths = resolveFixturePaths(root);
+      const removed = new Set();
+      for (const file of fs.readdirSync(path.join(root, "dist"))) {
+        if (/^check-release(?:-[\w-]+)?\.m?js$/u.test(file)) {
+          const relative = "dist/" + file;
+          fs.rmSync(path.join(root, relative));
+          removed.add(relative);
+        }
+      }
+      if (removed.size > 0) {
+        writeJson(
+          paths.inventory,
+          readJson(paths.inventory).filter((entry) => !removed.has(entry)),
+        );
+        updateFixtureContentInventory(paths, (entries) =>
+          entries.filter((entry) => !removed.has(entry.path)),
+        );
+      }
       stampFixtureVersion(root, futureFixtureVersion(sourceVersion, sequence));
     }),
   };
 }
 
-function packFutureRuntimeFixture(candidateTarball, outputTarball, sequence = 0) {
+/**
+ * A future plugin package. `targetVersion`, when given, is the core version it is served beside;
+ * otherwise the plugin's own release is advanced, which matches only a core cut from that release.
+ */
+export function packFuturePluginFixture(
+  candidateTarball,
+  outputTarball,
+  sequence = 0,
+  expectedName = "",
+  targetVersion = "",
+) {
+  const receipt = packTransformedFixture(candidateTarball, outputTarball, (root, sourceVersion) => {
+    const version = targetVersion || futureFixtureVersion(sourceVersion, sequence);
+    const manifestPath = path.join(root, "package.json");
+    const manifest = readJson(manifestPath);
+    if (
+      typeof manifest.name !== "string" ||
+      !manifest.name.startsWith("@openclaw/") ||
+      (expectedName && manifest.name !== expectedName)
+    ) {
+      throw new Error("future plugin fixture requires " + (expectedName || "an @openclaw package"));
+    }
+    if (
+      typeof manifest.version !== "string" ||
+      !/^\d{4}\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$/iu.test(
+        manifest.version,
+      ) ||
+      manifest.openclaw?.build?.openclawVersion !== sourceVersion
+    ) {
+      throw new Error("plugin package version and OpenClaw build cohort must match");
+    }
+    manifest.version = version;
+    manifest.openclaw.build.openclawVersion = version;
+    writeJson(manifestPath, manifest);
+    return { name: manifest.name };
+  });
   return {
-    method: "candidate-same-schema-runtime-fixture",
-    name: "@openclaw/codex",
-    ...packTransformedFixture(candidateTarball, outputTarball, (root, sourceVersion) => {
-      const version = futureFixtureVersion(sourceVersion, sequence);
-      const manifestPath = path.join(root, "package.json");
-      const manifest = readJson(manifestPath);
-      if (manifest.name !== "@openclaw/codex") {
-        throw new Error("future runtime fixture requires the @openclaw/codex package");
-      }
-      if (
-        typeof manifest.version !== "string" ||
-        !/^\d{4}\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$/iu.test(
-          manifest.version,
-        ) ||
-        manifest.openclaw?.build?.openclawVersion !== manifest.version
-      ) {
-        throw new Error("runtime package version and OpenClaw build cohort must match");
-      }
-      manifest.version = version;
-      manifest.openclaw.build.openclawVersion = version;
-      writeJson(manifestPath, manifest);
-    }),
+    method:
+      receipt.name === "@openclaw/codex"
+        ? "candidate-same-schema-runtime-fixture"
+        : "candidate-same-schema-plugin-fixture",
+    ...receipt,
   };
 }
 
@@ -459,22 +551,18 @@ function main() {
     );
     return;
   }
-  if (
-    (mode === "first-hop-tarball" ||
-      mode === "negative-tarball" ||
-      mode === "future-tarball" ||
-      mode === "unsupported-admission-tarball" ||
-      mode === "future-runtime-tarball") &&
-    packageRoot &&
-    outputTarball
-  ) {
-    const pack = {
-      "first-hop-tarball": packFirstHopUpdateFixture,
-      "negative-tarball": packNegativeUpdateFixture,
-      "future-tarball": packFutureUpdateFixture,
-      "unsupported-admission-tarball": packUnsupportedAdmissionFixture,
-      "future-runtime-tarball": packFutureRuntimeFixture,
-    }[mode];
+  const packers = {
+    "first-hop-tarball": packFirstHopUpdateFixture,
+    "negative-tarball": packNegativeUpdateFixture,
+    "future-tarball": packFutureUpdateFixture,
+    "unsupported-admission-tarball": packUnsupportedAdmissionFixture,
+    "future-plugin-tarball": packFuturePluginFixture,
+    // The v2026.9.7 extended-stable survivor calls this mode against trusted tooling.
+    // Retire the alias with that frozen lane, retaining its Codex-only identity check.
+    "future-runtime-tarball": (source, output, fixtureSequence) =>
+      packFuturePluginFixture(source, output, fixtureSequence, "@openclaw/codex"),
+  };
+  if (Object.hasOwn(packers, mode) && packageRoot && outputTarball) {
     const fixtureArg =
       mode === "negative-tarball"
         ? (sequence ?? "")
@@ -482,13 +570,13 @@ function main() {
           ? 0
           : Number(sequence);
     process.stdout.write(
-      `${JSON.stringify(pack(packageRoot, outputTarball, fixtureArg), null, 2)}\n`,
+      `${JSON.stringify(packers[mode](packageRoot, outputTarball, fixtureArg), null, 2)}\n`,
     );
     return;
   }
   if (!packageRoot || (mode !== "negative" && mode !== "future")) {
     throw new Error(
-      "usage: update-first-hop-package-fixtures.mjs pack-filename <npm-pack.json> OR <negative|future> <package-root> OR <first-hop-tarball|negative-tarball|future-tarball|unsupported-admission-tarball|future-runtime-tarball> <source.tgz> <new-output.tgz> [sequence0–9]",
+      "usage: update-first-hop-package-fixtures.mjs pack-filename <npm-pack.json> OR <negative|future> <package-root> OR <first-hop-tarball|negative-tarball|future-tarball|unsupported-admission-tarball|future-plugin-tarball|future-runtime-tarball> <source.tgz> <new-output.tgz> [sequence0–9]",
     );
   }
   if (mode === "negative") {

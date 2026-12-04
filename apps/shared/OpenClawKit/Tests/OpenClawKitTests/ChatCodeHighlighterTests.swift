@@ -111,10 +111,46 @@ struct ChatCodeHighlighterTests {
         #expect(String(first.characters) == code)
     }
 
+    @Test(arguments: [("\u{E9}", "e\u{301}"), ("A\u{30A}", "\u{C5}")])
+    @MainActor func `cached highlights preserve the requested Unicode spelling`(_ first: String, _ second: String) {
+        for spelling in [first, second] {
+            let code = "let name = \"\(spelling)\""
+            let highlighted = ChatCodeHighlightCache.highlighted(code: code, languageId: "swift")
+            #expect(String(highlighted.characters).utf8.elementsEqual(code.utf8))
+        }
+    }
+
     @Test @MainActor func `oversized blocks bypass highlighting unchanged`() {
         let code = String(repeating: "let value = 1\n", count: ChatCodeHighlighter.maxHighlightedLines)
         let highlighted = ChatCodeHighlightCache.highlighted(code: code, languageId: "swift")
         #expect(String(highlighted.characters) == code)
         #expect(!ChatCodeHighlighter.isWithinHighlightLimits(code))
+    }
+
+    @Test @MainActor func `cache pressure retains recently displayed highlights and evicts only one`() {
+        var storage = ChatCodeHighlightCache.Storage()
+        var builds = 0
+        func makeValue() -> AttributedString {
+            builds += 1
+            return AttributedString("highlighted")
+        }
+
+        for index in 0..<160 {
+            _ = storage.value(for: "swift\u{0}let value = \(index)", create: makeValue)
+        }
+        // The oldest insertion is still visible; another consumer adds a new block.
+        _ = storage.value(for: "swift\u{0}let value = 0", create: makeValue)
+        _ = storage.value(for: "swift\u{0}let value = 160", create: makeValue)
+        #expect(builds == 161)
+
+        _ = storage.value(for: "swift\u{0}let value = 0", create: makeValue)
+        for index in 2...160 {
+            _ = storage.value(for: "swift\u{0}let value = \(index)", create: makeValue)
+        }
+        #expect(builds == 161)
+
+        // The least recently used entry must be gone: retention remains bounded.
+        _ = storage.value(for: "swift\u{0}let value = 1", create: makeValue)
+        #expect(builds == 162)
     }
 }

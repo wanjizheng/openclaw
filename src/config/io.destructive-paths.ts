@@ -103,6 +103,12 @@ export function collectDestructiveChanges(
   }
 }
 
+export function resolveDestructiveConfigPaths(before: unknown, after: unknown): ConfigPath[] {
+  const paths = new Set<string>();
+  collectDestructiveChanges(before, after, [], paths);
+  return [...paths].map(parseConfigPathKey);
+}
+
 /** Derive exact pruned parents so managed removal never grants siblings authority. */
 function resolveWriterManagedConfigPathsForWrite(snapshot: unknown): ConfigPath[] {
   if (!isRecord(snapshot)) {

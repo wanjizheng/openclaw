@@ -1,6 +1,3 @@
-/**
- * Runtime SDK subpath for classifying session keys and parsing transcript identities.
- */
 export {
   isIncognitoSessionKey,
   resolveAgentIdFromSessionKey,
@@ -10,4 +7,5 @@ export {
   isCronRunSessionKey,
   isDreamingNarrativeSessionStoreKey,
 } from "../sessions/session-key-utils.js";
-export { parseUsageCountedSessionIdFromFileName } from "../config/sessions/artifacts.js";
+export { parseUsageCountedSessionIdFromFileName } from "../config/sessions/transcript-file-names.js";
+export { normalizeSessionKeyForComparison } from "../../packages/normalization-core/src/session-key-comparison.js";

@@ -14,14 +14,38 @@ import {
   type CodexAppServerClient,
 } from "./client.js";
 import { codexPrewriteRejectionCause } from "./rpc-error.js";
-import {
-  isCodexAppServerStartSelectionChangedError,
-  retireSharedCodexAppServerClientIfCurrent,
-} from "./shared-client.js";
+import { retireSharedCodexAppServerClientIfCurrent } from "./shared-client.js";
 import { getCodexAppServerTurnRouter } from "./turn-router.js";
 
 export const CODEX_APP_SERVER_INTERRUPT_TIMEOUT_MS = 5_000;
 export const CODEX_APP_SERVER_UNSUBSCRIBE_TIMEOUT_MS = 5_000;
+export const CODEX_ONE_SHOT_CLIENT_CLOSE_OPTIONS = {
+  exitTimeoutMs: 6_000,
+  // A clean Codex shutdown can spend several seconds flushing its state database
+  // after stdin closes under release-path load. Preserve a bounded grace period
+  // so that work is not converted into a forced, uncertain cleanup receipt.
+  forceKillDelayMs: 5_000,
+} as const;
+
+export async function closeCodexIsolatedAttemptClient(
+  client: CodexAppServerClient | undefined,
+  releaseLease: () => void,
+  oneShotCliRun: boolean | undefined,
+): Promise<void> {
+  // Releasing an isolated lease calls close(). Start shutdown with the
+  // one-shot policy while this run still owns the first close.
+  const oneShotClose = oneShotCliRun
+    ? client?.closeAndWait(CODEX_ONE_SHOT_CLIENT_CLOSE_OPTIONS)
+    : undefined;
+  releaseLease();
+  if (client) {
+    const result = await (oneShotClose ?? client.closeAndWait(CODEX_ONE_SHOT_CLIENT_CLOSE_OPTIONS));
+    if (oneShotCliRun && result.cleanup === "uncertain") {
+      throw new Error("Codex isolated client cleanup could not be confirmed");
+    }
+  }
+}
+
 const CODEX_NO_ACTIVE_TURN_ERROR_CODE = -32_600;
 const CODEX_NO_ACTIVE_TURN_ERROR_MESSAGE = "no active turn to interrupt";
 
@@ -97,6 +121,7 @@ export async function interruptCodexTurnAndWaitBestEffort(
     threadId: string;
     turnId: string;
     timeoutMs?: number;
+    assertCurrent?: () => void;
   },
 ): Promise<boolean> {
   const timeoutMs =
@@ -106,8 +131,12 @@ export async function interruptCodexTurnAndWaitBestEffort(
   const requestParams = { threadId: params.threadId, turnId: params.turnId };
   let cancelWatch: (() => void) | undefined;
   try {
+    params.assertCurrent?.();
     if (!params.turnId) {
-      await client.request("turn/interrupt", requestParams, { timeoutMs });
+      await client.request("turn/interrupt", requestParams, {
+        timeoutMs,
+        assertCurrent: params.assertCurrent,
+      });
       return true;
     }
     const deadline = performance.now() + timeoutMs;
@@ -128,7 +157,9 @@ export async function interruptCodexTurnAndWaitBestEffort(
     }
     const requestInterrupt = async () => {
       try {
+        params.assertCurrent?.();
         await client.request("turn/interrupt", requestParams, {
+          assertCurrent: params.assertCurrent,
           timeoutMs: Math.max(1, deadline - performance.now()),
           // The client floors RPC timeouts at 100ms. The lifecycle signal owns
           // the exact remaining deadline and cancels RPCs when terminal wins.
@@ -171,10 +202,12 @@ export async function terminateCodexBackgroundTerminals(
   threadId: string,
   oneShotCliRun = false,
   waitForNativeItems?: (signal: AbortSignal) => Promise<void>,
+  assertCurrent?: () => void,
 ): Promise<void> {
   const options = {
     timeoutMs: CODEX_APP_SERVER_INTERRUPT_TIMEOUT_MS,
     signal: AbortSignal.timeout(CODEX_APP_SERVER_INTERRUPT_TIMEOUT_MS),
+    assertCurrent,
   };
   try {
     // Codex returns the complete inventory when limit is omitted. Its process
@@ -258,7 +291,6 @@ export function shouldRetireCodexStartupClient(
   // Model-independent preflights preserve healthy conversations. A handoff with
   // an uncertain native write owns its retirement at the resume boundary.
   return (
-    !isCodexAppServerStartSelectionChangedError(cause) &&
     !isCodexAppServerOverloadError(cause) &&
     !(cause instanceof AgentHarnessPreflightError && cause.scope === undefined) &&
     (isCodexAppServerBrokenPipeError(cause) || !spawnedBy)

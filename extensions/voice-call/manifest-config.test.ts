@@ -4,7 +4,7 @@ import {
   type JsonSchemaObject,
 } from "openclaw/plugin-sdk/json-schema-runtime";
 import { describe, expect, it } from "vitest";
-import { VoiceCallConfigSchema } from "./src/config.js";
+import { normalizeVoiceCallConfig } from "./src/config.js";
 
 const manifest = JSON.parse(
   fs.readFileSync(new URL("./openclaw.plugin.json", import.meta.url), "utf8"),
@@ -24,7 +24,7 @@ describe("voice-call manifest streaming admission", () => {
       streaming: { enabled: true, hybridMode: true, crPath: "/acceptance/voice/cr" },
     };
 
-    expect(VoiceCallConfigSchema.safeParse(config).success).toBe(true);
+    expect(normalizeVoiceCallConfig(config).streaming.hybridMode).toBe(true);
     expect(validateManifestConfig(config).ok).toBe(true);
   });
 
@@ -36,7 +36,7 @@ describe("voice-call manifest streaming admission", () => {
   ])("rejects %s at both configuration boundaries", (_name, streaming) => {
     const config = { streaming };
 
-    expect(VoiceCallConfigSchema.safeParse(config).success).toBe(false);
+    expect(() => normalizeVoiceCallConfig(config)).toThrow();
     expect(validateManifestConfig(config).ok).toBe(false);
   });
 });

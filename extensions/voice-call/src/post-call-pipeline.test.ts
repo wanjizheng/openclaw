@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { VoiceCallConfigSchema } from "./config.js";
+import { normalizeVoiceCallConfig } from "./config.js";
 import { buildOnCallEndedHandler } from "./post-call-pipeline.js";
 import { CallRecordSchema } from "./types.js";
 
@@ -51,11 +51,17 @@ function fixture() {
   const deps = {
     scheduler,
     cleanup: { enqueue: mocks.enqueueCleanup, run: mocks.runCleanup },
-    config: VoiceCallConfigSchema.parse({
+    config: normalizeVoiceCallConfig({
       streaming: { hybridMode: true },
       postCallReport: { discord: { target: "user:123456789012345678" } },
     }),
-    coreConfig: { channels: { discord: { allowFrom: ["synthetic-owner"] } } },
+    coreConfig: {
+      agents: {
+        defaults: { model: { primary: "openai/default-summary-model" } },
+        entries: { sales: { model: "openai/sales-summary-model" } },
+      },
+      channels: { discord: { allowFrom: ["synthetic-owner"] } },
+    },
     agentRuntime: {
       runEmbeddedAgent,
       defaults: { provider: "openai", model: "synthetic-model" },
@@ -188,6 +194,8 @@ describe("service-owned post-call reports", () => {
     expect(runEmbeddedAgent).toHaveBeenCalledWith(
       expect.objectContaining({
         agentId: "sales",
+        provider: "openai",
+        model: "sales-summary-model",
         disableTools: true,
         senderIsOwner: false,
         sessionKey: "agent:sales:voice:summary:call-1",

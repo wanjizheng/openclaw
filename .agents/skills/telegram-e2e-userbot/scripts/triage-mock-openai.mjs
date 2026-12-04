@@ -97,7 +97,11 @@ async function writePreviewToolBoundary(response, body) {
     });
     writeChunk({}, "tool_calls");
   } else {
-    writeChunk({ content: "PREVIEW_FINAL_25592" });
+    const last = body.messages.at(-1);
+    const completed =
+      last?.role === "user" &&
+      JSON.stringify(last.content).includes("Continue unfinished work from the current results");
+    writeChunk({ content: completed ? "NO_REPLY" : "PREVIEW_FINAL_25592" });
     writeChunk({}, "stop");
   }
   response.end("data: [DONE]\n\n");
@@ -214,7 +218,7 @@ function functionCallResponse(name, argumentsText, suffix) {
 function toolCallEvents(sequence) {
   const args = JSON.stringify({ args: { id: "session_status", args: {} } });
   const suffix = createHash("sha256").update(`${sequence}:${args}`).digest("hex").slice(0, 10);
-  return functionCallResponse("tool_call", args, suffix);
+  return functionCallResponse("dispatch_action", args, suffix);
 }
 
 function namedToolCallEvents(name, args, sequence) {

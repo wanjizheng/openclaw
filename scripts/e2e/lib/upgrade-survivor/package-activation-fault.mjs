@@ -8,24 +8,23 @@ import { DatabaseSync } from "node:sqlite";
 
 function installPackageActivationFault({ journal, evidence, cut, terminate }) {
   assert(path.isAbsolute(journal) && path.isAbsolute(evidence));
-  assert(["publication-complete", "verification"].includes(cut));
+  assert(["publication-complete", "verification", "verification-rollback"].includes(cut));
   // oxlint-disable-next-line typescript/unbound-method -- Capture for interception/restoration; every call supplies the intercepted database through .call.
   const prepare = DatabaseSync.prototype.prepare;
   // oxlint-disable-next-line typescript/unbound-method -- Capture for interception/restoration; every call supplies the intercepted database through .call.
   const exec = DatabaseSync.prototype.exec;
   const armed = new WeakSet();
-  const matched = (row) => row?.phase === "publication-complete";
   const observeCommit = (db) => {
     if (!armed.has(db) || db.location() !== journal) {
       return;
     }
     armed.delete(db);
     const row = prepare.call(db, "SELECT * FROM package_activation WHERE slot = 1").get();
-    if (!matched(row) || fs.existsSync(evidence)) {
+    if (row?.phase !== "publication-complete" || fs.existsSync(evidence)) {
       return;
     }
     fs.writeFileSync(evidence, JSON.stringify({ cut, pid: process.pid, journal, row }));
-    if (cut !== "verification") {
+    if (cut === "publication-complete") {
       terminate();
     }
   };
@@ -55,10 +54,6 @@ function installPackageActivationFault({ journal, evidence, cut, terminate }) {
     }
     return result;
   };
-  return () => {
-    DatabaseSync.prototype.prepare = prepare;
-    DatabaseSync.prototype.exec = exec;
-  };
 }
 
 const specPath = process.env.OPENCLAW_SURVIVOR_PACKAGE_FAULT;
@@ -66,14 +61,16 @@ if (specPath) {
   const spec = JSON.parse(fs.readFileSync(specPath, "utf8"));
   // A real post-publication Doctor child fails, not a fabricated update result.
   if (
-    spec.cut === "verification" &&
-    process.argv.includes("doctor") &&
+    ["verification", "verification-rollback"].includes(spec.cut) &&
+    (process.argv.includes("doctor") || process.argv.includes("--doctor")) &&
     fs.existsSync(spec.evidence)
   ) {
-    // Change actual rollback bytes before failing verification, so the updater
-    // must refuse rollback rather than successfully restoring the old tree.
     const previousManifest = path.join(spec.previousRoot, "package.json");
-    fs.appendFileSync(previousManifest, "\n");
+    // The refusal case damages rollback bytes; the recovery case must leave the
+    // real retained tree intact so only the updater can authorize restoration.
+    if (spec.cut === "verification") {
+      fs.appendFileSync(previousManifest, "\n");
+    }
     const manifestDigest = createHash("sha256")
       .update(fs.readFileSync(previousManifest))
       .digest("hex");

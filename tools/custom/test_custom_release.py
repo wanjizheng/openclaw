@@ -208,9 +208,11 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(env["OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_ACTIVATION"], "0")
         swap, convergence = [call.kwargs["env"] for call in execute.call_args_list]
         self.assertEqual(swap["OPENCLAW_UPDATE_IN_PROGRESS"], "1")
+        self.assertEqual(swap["OPENCLAW_UPDATE_DEFER_CONFIGURED_PLUGIN_INSTALL_REPAIR"], "1")
         self.assertNotIn("OPENCLAW_UPDATE_POST_CORE_CONVERGENCE", swap)
         self.assertEqual(convergence["OPENCLAW_UPDATE_POST_CORE_CONVERGENCE"], "1")
-        self.assertNotIn("OPENCLAW_UPDATE_IN_PROGRESS", convergence)
+        self.assertEqual(convergence["OPENCLAW_UPDATE_IN_PROGRESS"], "1")
+        self.assertEqual(convergence["OPENCLAW_UPDATE_DEFER_CONFIGURED_PLUGIN_INSTALL_REPAIR"], "1")
 
     def test_cli_clears_inherited_phase_and_activation_markers(self):
         inherited = {
@@ -229,8 +231,8 @@ class ReleaseTests(unittest.TestCase):
             OWNER.cli(plan, "doctor", "--fix", update_phase="post-core")
         ordinary, convergence = [call.kwargs["env"] for call in execute.call_args_list]
         self.assertTrue(all(key not in ordinary for key in inherited))
-        self.assertNotIn("OPENCLAW_UPDATE_IN_PROGRESS", convergence)
-        self.assertNotIn("OPENCLAW_UPDATE_DEFER_CONFIGURED_PLUGIN_INSTALL_REPAIR", convergence)
+        self.assertEqual(convergence["OPENCLAW_UPDATE_IN_PROGRESS"], "1")
+        self.assertEqual(convergence["OPENCLAW_UPDATE_DEFER_CONFIGURED_PLUGIN_INSTALL_REPAIR"], "1")
         self.assertNotIn("OPENCLAW_COMPATIBILITY_HOST_VERSION", convergence)
         self.assertEqual(convergence["OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_ACTIVATION"], "0")
         self.assertEqual(convergence["OPENCLAW_UPDATE_POST_CORE_CONVERGENCE"], "1")
@@ -254,6 +256,9 @@ class ReleaseTests(unittest.TestCase):
         self.archive("core.tgz", {"package.json": json.dumps({
             "name": "openclaw", "version": "2026.10.3", "engines": {"node": ">=24.16.0 <25 || >=26.1.0"}})})
         events = []
+        health = iter(['{"ok":false}', '{"ok":true}'])
+        readiness_delays = []
+        real_await_readiness = OWNER.await_readiness
         real_run = OWNER.run
         install = Path(plan["prefix"]) / "lib/node_modules/openclaw"
         def execute(args, **options):
@@ -274,10 +279,12 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual((install / "node_modules/dependency").read_text(), "old dependency")
                 self.assertEqual((Path(plan["stateDir"]) / "agent.sqlite").read_text(), "old database")
         def cli(_plan, *args, **_options):
-            return "2026.7.1-2" if args == ("--version",) else '{"ok":true}'
+            return "2026.7.1-2" if args == ("--version",) else next(health)
         receipt = {"artifacts": {"core": {"file": "core.tgz"}, "voice": {"file": "voice.tgz"}}}
         with patch.object(OWNER, "verify", return_value=receipt), patch.object(OWNER, "service", side_effect=control), \
              patch.object(OWNER, "assert_services_stopped"), patch.object(OWNER, "cli", side_effect=cli), \
+             patch.object(OWNER, "await_readiness", side_effect=lambda plan, check: real_await_readiness(
+                 plan, check, clock=lambda: sum(readiness_delays), wait=readiness_delays.append)), \
              patch.object(OWNER, "run", side_effect=execute), \
              patch.object(OWNER.subprocess, "run", wraps=subprocess.run) as subprocess_run:
             # Only systemctl state probes are replaced; real tar fixtures still execute.
@@ -290,7 +297,8 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(OWNER.ReleaseError, "synthetic"):
                 OWNER.deploy(argparse.Namespace(receipt=str(receipt_path), plan=str(plan_path),
                     transaction=str(self.root / "deployment"), execute_deployment=True))
-        self.assertEqual(events, ["stop", "install", "stop", "daemon-reload", "start", "is-active"])
+        self.assertEqual(events, ["stop", "install", "stop", "daemon-reload", "start", "is-active", "is-active"])
+        self.assertEqual(readiness_delays, [5])
         self.assertEqual(OWNER.read_json(self.root / "deployment/transaction.json")["stage"], "rolled-back")
         self.assertTrue((self.root / "deployment/checkpoint.json").exists())
 
@@ -402,7 +410,7 @@ class ReleaseTests(unittest.TestCase):
         version, head = "2026.10.3", "a" * 40
         core = Path(plan["prefix"]) / "lib/node_modules/openclaw"
         OWNER.write_json(core / "package.json", {"name": "openclaw", "version": version})
-        OWNER.write_json(core / "dist/build-info.json", {"version": version, "commit": head})
+        OWNER.write_json(core / "dist/build-info.json", {"version": version, "commit": head, "buildId": "reviewed-build"})
         receipt = {"version": version, "head": head, "artifacts": {"core": {"files": {
             "openclaw.mjs": OWNER.digest(core / "openclaw.mjs"),
             "dist/build-info.json": OWNER.digest(core / "dist/build-info.json")}}}}
@@ -426,7 +434,7 @@ class ReleaseTests(unittest.TestCase):
                  "enabled": r["enabled"], "state": "enabled", "runtime": {"state": "active"}}
                 for r in records]
 
-    def runtime_cli(self, records, gateway_records=None):
+    def runtime_cli(self, records, gateway_records=None, build_id="reviewed-build"):
         def query(_plan, *args, **_options):
             if args == ("--version",):
                 return "OpenClaw 2026.10.3"
@@ -436,8 +444,8 @@ class ReleaseTests(unittest.TestCase):
                 return json.dumps({"plugins": records})
             if args[:3] == ("gateway", "call", "plugins.list"):
                 return json.dumps({"plugins": self.projected_gateway_records(records) if gateway_records is None else gateway_records})
-            if args[:1] == ("status",):
-                return '{"gateway":{"self":{"version":"2026.10.3"}}}'
+            if args[:2] == ("gateway", "status"):
+                return json.dumps({"rpc": {"ok": True, "server": {"version": "2026.10.3", "buildId": build_id}}})
             if args[:3] == ("gateway", "call", "health"):
                 return '{"ok":true}'
             raise AssertionError(args)
@@ -465,6 +473,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(all("packageName" not in r for r in records))
         with patch.object(OWNER, "cli", side_effect=self.runtime_cli(records, gateway)), patch.object(OWNER, "service"):
             OWNER.validate_runtime(plan, receipt)
+        with patch.object(OWNER, "cli", side_effect=self.runtime_cli(records, gateway, build_id="stale-build")), \
+             patch.object(OWNER, "service"):
+            with self.assertRaisesRegex(OWNER.ReleaseError, "Running Gateway build ID differs"):
+                OWNER.validate_runtime(plan, receipt)
 
     def test_gateway_metadata_mismatches_refused_for_each_plugin(self):
         plan, receipt, records = self.runtime_fixture()
@@ -607,11 +619,19 @@ class ReleaseTests(unittest.TestCase):
         events = []
         query = self.runtime_cli(records)
         def cli(_plan, *args, **options):
+            if args[:2] == ("config", "validate") and "migrate-config" not in events:
+                self.assertEqual(events, ["stop"])
+                raise OWNER.ReleaseError("Synthetic retired heartbeat configuration")
             if args[:2] == ("plugins", "install"):
                 self.assertEqual(options.get("update_phase"), "package-swap")
                 events.append("install:" + Path(args[2]).name)
                 return ""
             if args[:1] == ("doctor",):
+                if options.get("update_phase") == "package-swap":
+                    self.assertEqual(events, ["stop"])
+                    self.assertIn("--no-workspace-suggestions", args)
+                    events.append("migrate-config")
+                    return ""
                 self.assertEqual(events[-2:], ["install:voice.tgz", "install:discord.tgz"])
                 self.assertEqual(options.get("update_phase"), "post-core")
                 events.append("post-core-doctor")
@@ -640,6 +660,7 @@ class ReleaseTests(unittest.TestCase):
             OWNER.deploy(argparse.Namespace(receipt=str(receipt_path), plan=str(plan_path),
                 transaction=str(self.root / "converged-deployment"), execute_deployment=True))
         self.assertEqual(OWNER.read_json(self.root / "converged-deployment/transaction.json")["stage"], "verified")
+        self.assertLess(events.index("migrate-config"), events.index("install:voice.tgz"))
         self.assertLess(events.index("post-core-doctor"), events.index("start"))
 
     def test_deploy_is_never_implicit(self):

@@ -4,11 +4,71 @@
  * These details cross client/server boundaries, so readers normalize untrusted
  * payloads before using them in reconnect decisions or user-facing messages.
  */
+import { asPositiveInteger } from "@openclaw/normalization-core/number-coercion";
 import { normalizeOptionalTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
 import {
   isProtocolRecord,
   normalizeOptionalProtocolString,
 } from "./protocol-value-normalization.js";
+
+// Closed, identity-free causes: a failed check never grants continued access.
+const accessCauses = {
+  "access-record-inactive": false,
+  "profile-invalidated": false,
+  "plugin-lifetime-retired": true,
+  "policy-unavailable": true,
+  "policy-set-changed": true,
+  "policy-check-failed": false,
+  "grant-revoked": false,
+} as const;
+
+export type GatewayOperatorAccessCause = keyof typeof accessCauses;
+
+export function readGatewayOperatorAccessCause(value: unknown): GatewayOperatorAccessCause | null {
+  return typeof value === "string" && Object.hasOwn(accessCauses, value)
+    ? (value as GatewayOperatorAccessCause) // SAFETY: the own-key check restricts value to this closed table.
+    : null;
+}
+
+export function gatewayOperatorAccessError(cause: GatewayOperatorAccessCause) {
+  return accessError(
+    cause,
+    `Gateway access stopped [access-cause=${cause}]; ${accessCauses[cause] ? "retry after policy refresh." : "ask an administrator to restore access."}`,
+  );
+}
+
+function accessError(cause: GatewayOperatorAccessCause, message: string) {
+  const retryable = accessCauses[cause];
+  return {
+    code: "FORBIDDEN",
+    message,
+    details: { code: ConnectErrorDetailCodes.OPERATOR_ACCESS_DENIED, accessCause: cause },
+    retryable,
+    retryAfterMs: retryable ? 30_000 : undefined,
+  };
+}
+
+export function isGatewayOperatorAccessRetryable(details: unknown): boolean {
+  const cause = isProtocolRecord(details)
+    ? readGatewayOperatorAccessCause(details.accessCause)
+    : null;
+  return cause !== null && accessCauses[cause];
+}
+
+/** Only the access owner's coded closes participate; other 4001 policy changes still reconnect. */
+export function readGatewayOperatorAccessClose(code: number, reason: string) {
+  if (code !== 4001) {
+    return null;
+  }
+  // Preserve the owner's message; the deployed uncoded denial is terminal too.
+  const match =
+    /^Gateway access (?:stopped \[access-cause=([a-z-]+)\]; |is not active for this account;)/.exec(
+      reason,
+    );
+  return match
+    ? accessError(readGatewayOperatorAccessCause(match[1]) ?? "policy-check-failed", reason)
+    : null;
+}
 
 /** Structured connect-error codes carried in gateway error `details.code`. */
 export const ConnectErrorDetailCodes = {
@@ -45,6 +105,8 @@ export const ConnectErrorDetailCodes = {
   DEVICE_AUTH_SIGNATURE_INVALID: "DEVICE_AUTH_SIGNATURE_INVALID",
   DEVICE_AUTH_PUBLIC_KEY_INVALID: "DEVICE_AUTH_PUBLIC_KEY_INVALID",
   PAIRING_REQUIRED: "PAIRING_REQUIRED",
+  PAIRING_REJECTED: "PAIRING_REJECTED",
+  PAIRING_EXPIRED: "PAIRING_EXPIRED",
   CLIENT_VERSION_MISMATCH: "CLIENT_VERSION_MISMATCH",
 } as const;
 
@@ -79,6 +141,7 @@ type PairingConnectErrorDetails = {
   recommendedNextStep?: ConnectRecoveryNextStep;
   retryable?: boolean;
   pauseReconnect?: boolean;
+  waitForResolution?: boolean;
   deviceId?: string;
   requestedRole?: string;
   requestedScopes?: string[];
@@ -234,6 +297,9 @@ function createPairingConnectErrorDetails(
     ...(params.recommendedNextStep ? { recommendedNextStep: params.recommendedNextStep } : {}),
     ...(params.retryable !== undefined ? { retryable: params.retryable } : {}),
     ...(params.pauseReconnect !== undefined ? { pauseReconnect: params.pauseReconnect } : {}),
+    ...(params.waitForResolution !== undefined
+      ? { waitForResolution: params.waitForResolution }
+      : {}),
     ...(params.deviceId ? { deviceId: params.deviceId } : {}),
     ...(params.requestedRole ? { requestedRole: params.requestedRole } : {}),
     ...(params.requestedScopes ? { requestedScopes: params.requestedScopes } : {}),
@@ -281,6 +347,7 @@ export function buildPairingConnectErrorDetails(
     recommendedNextStep: params.recommendedNextStep,
     retryable: params.retryable,
     pauseReconnect: params.pauseReconnect,
+    waitForResolution: params.waitForResolution,
   });
 }
 
@@ -331,6 +398,8 @@ export function readPairingConnectErrorDetails(
     retryable: typeof details.retryable === "boolean" ? details.retryable : undefined,
     pauseReconnect:
       typeof details.pauseReconnect === "boolean" ? details.pauseReconnect : undefined,
+    waitForResolution:
+      typeof details.waitForResolution === "boolean" ? details.waitForResolution : undefined,
   });
 }
 
@@ -342,7 +411,7 @@ export function readConnectPairingRequiredMessage(
   if (!normalizedMessage) {
     return null;
   }
-  const normalized = normalizedMessage.trim().toLowerCase();
+  const normalized = normalizedMessage.toLowerCase();
   let reason: ConnectPairingRequiredReason | undefined;
   for (const [candidate, metadata] of Object.entries(PAIRING_CONNECT_REASON_METADATA) as Array<
     [ConnectPairingRequiredReason, { message: string }]
@@ -367,10 +436,13 @@ export function readConnectPairingRequiredMessage(
   };
 }
 
+// A remote client's own approve call hits the same pairing gate, so name the Gateway host.
 const PAIRING_APPROVAL_REMEDIATION =
-  "Run `openclaw devices approve --latest` to preview the pending request, then rerun the printed " +
-  "`openclaw devices approve <requestId>` command and reconnect (pass the same --url and " +
-  "--token/--password flags if you connected with explicit credentials).";
+  "Approve this request from the Gateway host: run " +
+  "`openclaw devices approve --latest` there to preview the pending request, then run the printed " +
+  "`openclaw devices approve <requestId>` command (add --url and --token/--password if that " +
+  "CLI needs them to reach the Gateway), or approve it in the Gateway's Control UI " +
+  "(Settings -> Devices). Then reconnect.";
 const DEVICE_TOKEN_REMEDIATION =
   "Rotate the paired-device token with `openclaw devices rotate --device <deviceId> --role operator`, then reconnect.";
 const SHARED_TOKEN_REMEDIATION =
@@ -400,15 +472,10 @@ function readIdentityProxyRejection(details: unknown): { cloudflareAccess: boole
     return null;
   }
   const location = normalizeOptionalProtocolString(details.location);
-  if (!location) {
-    return { cloudflareAccess: false };
-  }
-  try {
-    const hostname = new URL(location).hostname.toLowerCase().replace(/\.+$/u, "");
-    return { cloudflareAccess: hostname.endsWith(".cloudflareaccess.com") };
-  } catch {
-    return { cloudflareAccess: false };
-  }
+  const hostname = URL.parse(location ?? "")
+    ?.hostname.toLowerCase()
+    .replace(/\.+$/u, "");
+  return { cloudflareAccess: hostname?.endsWith(".cloudflareaccess.com") ?? false };
 }
 
 /** Classifies Gateway connect failures from structured details, with one legacy text fallback. */
@@ -506,10 +573,11 @@ export function formatConnectPairingRequiredMessage(details: unknown): string {
 
 /** Formats connect errors using structured details before falling back to raw messages. */
 export function formatConnectErrorMessage(params: { message?: string; details?: unknown }): string {
-  if (readConnectErrorDetailCode(params.details) === ConnectErrorDetailCodes.PAIRING_REQUIRED) {
+  const code = readConnectErrorDetailCode(params.details);
+  if (code === ConnectErrorDetailCodes.PAIRING_REQUIRED) {
     return formatConnectPairingRequiredMessage(params.details);
   }
-  if (readConnectErrorDetailCode(params.details) === ConnectErrorDetailCodes.PROTOCOL_MISMATCH) {
+  if (code === ConnectErrorDetailCodes.PROTOCOL_MISMATCH) {
     return formatProtocolMismatchMessage(params.message, params.details);
   }
   return normalizeOptionalProtocolString(params.message) ?? "gateway request failed";
@@ -522,28 +590,22 @@ function formatProtocolMismatchMessage(message: string | undefined, details: unk
     expectedProtocol?: unknown;
     minimumProbeProtocol?: unknown;
   };
-  const clientMin = normalizeProtocolNumber(raw.clientMinProtocol);
-  const clientMax = normalizeProtocolNumber(raw.clientMaxProtocol);
-  const expected = normalizeProtocolNumber(raw.expectedProtocol);
-  const probeMin = normalizeProtocolNumber(raw.minimumProbeProtocol);
+  const clientMin = asPositiveInteger(raw.clientMinProtocol);
+  const clientMax = asPositiveInteger(raw.clientMaxProtocol);
+  const expected = asPositiveInteger(raw.expectedProtocol);
+  const probeMin = asPositiveInteger(raw.minimumProbeProtocol);
   const parts: string[] = [];
   if (clientMin !== undefined && clientMax !== undefined) {
     parts.push(
-      clientMin === clientMax
-        ? `Control UI v${clientMin}`
-        : `Control UI v${clientMin}-v${clientMax}`,
+      clientMin === clientMax ? `Web app v${clientMin}` : `Web app v${clientMin}-v${clientMax}`,
     );
   }
   if (expected !== undefined) {
     parts.push(`Gateway v${expected}`);
   }
   if (probeMin !== undefined) {
-    parts.push(`probe min v${probeMin}`);
+    parts.push(`connection check min v${probeMin}`);
   }
   const normalized = normalizeOptionalProtocolString(message) ?? "protocol mismatch";
   return parts.length > 0 ? `${normalized}: ${parts.join(", ")}` : normalized;
-}
-
-function normalizeProtocolNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
 }

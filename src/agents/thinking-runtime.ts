@@ -36,19 +36,6 @@ export function hasResolvedThinkingCatalogEntry(params: {
   );
 }
 
-/** Native runtimes resolve their own observations; host turns cannot borrow native-only facts. */
-export function needsThinkHydration(
-  catalog: readonly ThinkingCatalogEntry[] | undefined,
-  provider: string,
-  model: string,
-  agentRuntime: string,
-): boolean {
-  return (
-    agentRuntime !== "openclaw" ||
-    !hasResolvedThinkingCatalogEntry({ catalog, provider, model, agentRuntime })
-  );
-}
-
 export function normalizeThinkingCatalogProviders<T extends ThinkingCatalogEntry>(
   catalog: readonly T[],
 ): T[] {
@@ -63,7 +50,7 @@ export function concretizeAgentRuntime(runtime: string): string {
   return runtime === "auto" ? "openclaw" : runtime;
 }
 
-/** Resolves an explicit session override before configured model/provider policy. */
+/** Resolves session and configured runtime policy, retaining placement for implicit selection. */
 export function resolveEffectiveAgentRuntime(
   params: {
     cfg: OpenClawConfig;
@@ -71,6 +58,8 @@ export function resolveEffectiveAgentRuntime(
     modelId: string;
     modelApi?: string | null;
     modelBaseUrl?: unknown;
+    /** Existing placement owns runtime selection only when policy is implicit. */
+    placementRuntime?: string;
     sessionEntry?: Pick<
       SessionEntry,
       "agentHarnessId" | "agentRuntimeOverride" | "modelSelectionLocked"
@@ -84,7 +73,7 @@ export function resolveEffectiveAgentRuntime(
     entry: params.sessionEntry,
     cfg: params.cfg,
   });
-  const runtime = resolveAvailableAgentHarnessPolicy({
+  const policy = resolveAvailableAgentHarnessPolicy({
     ...params,
     mode: params.mode ?? "projection",
     config: params.cfg,
@@ -94,7 +83,11 @@ export function resolveEffectiveAgentRuntime(
     },
     agentHarnessId: params.sessionEntry?.modelSelectionLocked ? sessionRuntime : undefined,
     agentHarnessRuntimeOverride: sessionRuntime,
-  }).runtime;
+  });
+  const runtime =
+    policy.runtimeSource === "implicit"
+      ? (params.placementRuntime ?? policy.runtime)
+      : policy.runtime;
   if (runtime === "auto") {
     // Reuse the loaded harness registry without triggering plugin discovery.
     // This keeps thinking policy aligned with the harness that would own the turn.

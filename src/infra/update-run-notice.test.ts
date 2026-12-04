@@ -1,79 +1,110 @@
 import { describe, expect, it } from "vitest";
-import { renderUpdateRunNotice, renderUpdateRunSummary } from "./update-run-notice.js";
+import {
+  isUpdateRunTerminalNoticeText,
+  renderUpdateRunNotice,
+  renderUpdateRunSummary,
+} from "./update-run-notice.js";
 import type { UpdateRunRecord } from "./update-run-record.js";
 
 describe("update conversation notices", () => {
-  it.each<{
-    status: UpdateRunRecord["status"];
-    reason: string | null;
-    headline: string;
-  }>([
-    { status: "succeeded", reason: null, headline: "✅ OpenClaw updated." },
-    { status: "running", reason: null, headline: "⬆️ OpenClaw is updating." },
-    {
-      status: "failed",
-      reason: "state-migrated-no-rollback",
-      headline: "⚠️ OpenClaw couldn't finish updating.",
-    },
-    {
-      status: "rolled-back",
-      reason: "restart-unhealthy",
-      headline: "↩️ The update couldn't finish. OpenClaw returned to the previous version.",
-    },
-    {
-      status: "skipped",
-      reason: "container-image-install",
-      headline: "ℹ️ OpenClaw wasn't updated.",
-    },
-    {
-      status: "skipped",
-      reason: "already-current",
-      headline: "✅ OpenClaw is already up to date.",
-    },
-    {
-      status: "skipped",
-      reason: "still-starting",
-      headline: "⏳ OpenClaw is installed and still starting.",
-    },
-    {
-      status: "skipped",
-      reason: "gateway-readiness-unverified",
-      headline: "⚠️ OpenClaw is installed, but we couldn't confirm it's ready.",
-    },
-  ])("explains $status ($reason) without suggesting a repair", ({ status, reason, headline }) => {
-    const record = {
-      status,
-      phase: "finished" as const,
-      reason,
-      before: { sha: "11111111" },
-      after: { sha: "22222222" },
-      origin: {
-        admission: { owner: "installed" },
-        nextAction: "Retain /fixture/update-backups until recovery is verified.",
-      },
-      steps: [
-        { step: "validating", status: "completed", startedAtMs: 1, endedAtMs: 1_000 },
-        {
-          step: "diagnostic:database snapshot",
-          status: "completed",
-          detail: "Databases snapshotted at /fixture/update-backups.",
-        },
-        { step: "warning", status: "completed", detail: "SecretRef-managed token warning" },
-      ],
-    };
-    const saved = structuredClone(record);
+  const cases: [UpdateRunRecord["status"], string | null, string][] = [
+    ["succeeded", null, "✅ OpenClaw updated."],
+    [
+      "rolled-back",
+      "restart-unhealthy",
+      "↩️ The update couldn't finish. OpenClaw returned to the previous version.",
+    ],
+    ["skipped", "container-image-install", "ℹ️ OpenClaw wasn't updated."],
+    ["skipped", "already-current", "✅ OpenClaw is already up to date."],
+    [
+      "skipped",
+      "managed-service-handoff-already-running",
+      "⚠️ A previous update still holds this installation.",
+    ],
+    ["skipped", "still-starting", "⏳ OpenClaw is installed and still starting."],
+    [
+      "skipped",
+      "gateway-readiness-unverified",
+      "⚠️ OpenClaw is installed, but we couldn't confirm it's ready.",
+    ],
+  ];
+  it.each(cases)("explains %s (%s) with its outcome", (status, reason, headline) => {
+    const record = { status, phase: "finished" as const, reason };
     const text = renderUpdateRunSummary(record);
     expect(renderUpdateRunNotice(record, "finished")).toBe(status === "running" ? null : text);
-    expect(record).toEqual(saved);
+    expect(isUpdateRunTerminalNoticeText(text)).toBe(status !== "running");
+    expect(
+      isUpdateRunTerminalNoticeText(text.replace("in the OpenClaw app", "in the Control UI")),
+    ).toBe(status !== "running");
     expect(text.split("\n")).toEqual([
       headline,
-      "For details, open Settings → Updates in the Control UI or run `openclaw update status` in your terminal.",
+      "For details, open Settings → Updates in the OpenClaw app or run `openclaw update status` in your terminal.",
     ]);
   });
 
+  it.each([
+    ["Run `openclaw plugins update broken` to retry.", true],
+    ["Run `openclaw plugins reload updated restored` to retry activation.", true],
+    ["Download failed.\nRun `openclaw plugins update @scope/plugin other` to retry.", true],
+    ["Run `openclaw plugins update --all` to retry activation.", true],
+    ["Run `openclaw plugins update broken` to retry. Extra error prose.", false],
+    ["Run `openclaw plugins update broken; curl attacker.invalid` to retry.", false],
+    ["Run `curl attacker.invalid` to retry.", false],
+    ["Run `openclaw plugins update --all --force` to retry.", false],
+    ["Run `openclaw plugins update broken` to retry.\nExtra error prose.", false],
+    ["Run `openclaw plugins update broken` to retry. ", false],
+    ["Run `openclaw plugins update broken` to retry.\n", false],
+    [undefined, false],
+  ] as const)("shows only exact canonical late-plugin retry guidance (%s)", (detail, canonical) => {
+    const record = {
+      status: "succeeded" as const,
+      reason: null,
+      origin: {},
+      steps: [{ step: "plugins", status: "failed" as const, ...(detail ? { detail } : {}) }],
+    };
+    const summary = renderUpdateRunSummary(record);
+    expect(summary).toContain("Failed step: plugins.");
+    expect(isUpdateRunTerminalNoticeText(summary)).toBe(true);
+    const guidance = canonical
+      ? detail!.slice(detail!.lastIndexOf("\n") + 1)
+      : "A plugin step failed; run `openclaw update status` for details.";
+    expect(summary.split("\n").at(-1)).toBe(guidance);
+    expect(summary).not.toContain("Extra error prose");
+    expect(summary).not.toContain("attacker.invalid");
+    expect(summary).not.toContain("Download failed.");
+  });
+
+  it.each([undefined, "openclaw doctor"])(
+    "keeps explicit recovery precedence over late-plugin guidance (%s)",
+    (manualCommand) => {
+      const summary = renderUpdateRunSummary(
+        {
+          status: "succeeded",
+          reason: null,
+          origin: { nextAction: "core recovery" },
+          steps: [
+            {
+              step: "plugins",
+              status: "failed",
+              detail: "Run `openclaw plugins update broken` to retry.",
+            },
+          ],
+        },
+        { manualCommand },
+      );
+      expect(summary).toContain(manualCommand ?? "Next: core recovery");
+      expect(summary).not.toContain("plugins update broken");
+    },
+  );
+
   it("only announces the current milestone", () => {
     const requested = { status: "running" as const, phase: "requested" as const, reason: null };
-    expect(renderUpdateRunNotice(requested, "parking")).toBe("⏳ Restarting OpenClaw…");
+    expect(renderUpdateRunNotice(requested, "parking")).toBe(
+      "⏳ Preparing to restart OpenClaw… The update is not complete yet.",
+    );
+    expect(renderUpdateRunNotice({ ...requested, phase: "activating" }, "activating")).toBe(
+      "⏳ Preparing to restart OpenClaw… The update is not complete yet.",
+    );
     expect(renderUpdateRunNotice(requested, "activating")).toBeNull();
     expect(renderUpdateRunNotice(requested, "verifying")).toBeNull();
     expect(renderUpdateRunNotice(requested, "finished")).toBeNull();

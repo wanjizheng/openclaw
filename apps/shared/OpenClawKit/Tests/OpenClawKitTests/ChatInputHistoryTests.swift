@@ -71,6 +71,28 @@ struct ChatInputHistoryTests {
         #expect(history.cancel() == "working draft")
     }
 
+    @Test func `paging an older identical input preserves the path back to the draft`() {
+        var history = ChatInputHistory()
+        history.seed(transcriptInputs: ["middle", "same"])
+        #expect(history.previous(draft: "working draft") == "same")
+
+        history.seed(transcriptInputs: ["same", "middle", "same"])
+
+        #expect(history.next() == "working draft")
+    }
+
+    @Test func `evicting an older duplicate keeps the selected input`() {
+        var history = ChatInputHistory()
+        let middle = (1..<(ChatInputHistory.limit - 1)).map { "entry-\($0)" }
+        history.seed(transcriptInputs: ["same"] + middle + ["same"])
+        #expect(history.previous(draft: "working draft") == "same")
+
+        history.record("newest")
+
+        #expect(history.next() == "newest")
+        #expect(history.next() == "working draft")
+    }
+
     @Test func `late successful input preserves active recall draft`() {
         var history = ChatInputHistory()
         history.record("older")
@@ -181,6 +203,25 @@ struct ChatInputHistoryTests {
 
         #expect(!history.isRecalling)
         #expect(history.stashedDraft == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func `saving while recalling stores the stashed draft, not the history entry`() async throws {
+        let (store, _, databaseDirectory) = try makeOutboxStore()
+        defer { try? FileManager.default.removeItem(at: databaseDirectory) }
+        let vm = await makeOutboxViewModel(transport: OutboxTestTransport(healthy: false), outbox: store)
+        await settleComposerDraft(vm)
+        vm.recordSuccessfulInput("already sent", sessionKey: vm.composerSessionKey(for: vm.sessionKey))
+        vm.input = "working draft"
+        #expect(vm.recallPreviousInput(caretOnFirstLine: true))
+        #expect(vm.input == "already sent")
+        vm.detachTransport()
+        await settleComposerDraft(vm)
+
+        let rebuilt = await makeOutboxViewModel(transport: OutboxTestTransport(healthy: false), outbox: store)
+        defer { rebuilt.detachTransport() }
+        await settleComposerDraft(rebuilt)
+        #expect(rebuilt.input == "working draft")
     }
 }
 
