@@ -26,6 +26,39 @@ afterEach(() => {
 });
 
 describe("generateHybridAudioUrl", () => {
+  it("uses the same configured v3 voice settings for the MP3 path", async () => {
+    const root = managedDirs.make("voice-call-sag-settings-");
+    const argumentsFile = path.join(root, "arguments");
+    fs.writeFileSync(
+      path.join(root, "sag"),
+      `#!/bin/sh
+printf '%s\\n' "$@" > "$VOICE_CALL_TEST_ARGS"
+while [ "$1" != "--output" ]; do shift; done
+printf 'audio' > "$2"
+`,
+      { mode: 0o700 },
+    );
+    const voiceId = "FixtureVoiceId000001";
+    vi.stubEnv("PATH", root);
+    vi.stubEnv("VOICE_MESSAGES_DIR", root);
+    vi.stubEnv("VOICE_CALL_TEST_ARGS", argumentsFile);
+    vi.stubEnv("SAG_VOICE_ID", voiceId);
+    vi.stubEnv("SAG_MODEL_ID", "eleven_v3");
+
+    const result = await generateHybridAudioUrl({
+      text: "慢慢说。",
+      voiceConfig: {
+        publicUrl: "https://example.test/voice",
+        streaming: { providers: { twilio: { voice: voiceId + "-v3-1_0.4" } } },
+      } as VoiceCallConfig,
+      coreConfig: {},
+      callId: "fixture",
+    });
+
+    expect(result).toBeDefined();
+    expect(fs.readFileSync(argumentsFile, "utf8")).toContain("--stability\n1\n--similarity\n0.4\n");
+  });
+
   it("makes a private fallback TTS file readable by the public audio server", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "voice-call-audio-"));
     tempDirs.push(root);

@@ -190,6 +190,38 @@ it("streams only decoded spoken prefixes and adds the carrier-confirmed interrup
   expect(args.transcriptPrompt).toBe("hello there");
 });
 
+it("streams leading and inline audio tags together with the speech they affect", async () => {
+  const { runtime, runEmbeddedAgent } = createAgentRuntime([]);
+  const onPartialSpokenText = vi.fn();
+  const reply = "[warmly] 好呀。 [laughs] 这句真有趣。";
+  runEmbeddedAgent.mockImplementationOnce(async (args) => {
+    for (const text of [
+      '{"spoken":"[war',
+      '{"spoken":"[warmly] ',
+      '{"spoken":"[warmly] 好呀。',
+      '{"spoken":"[warmly] 好呀。 [laug',
+      '{"spoken":"[warmly] 好呀。 [laughs] ',
+      '{"spoken":"[warmly] 好呀。 [laughs] 这句',
+      '{"spoken":"[warmly] 好呀。 [laughs] 这句真有趣。 [END_CALL]',
+    ]) {
+      await args.onPartialReply?.({ text });
+    }
+    return agentResult(reply);
+  });
+  const { result } = await runGenerateVoiceResponse([], { runtime, onPartialSpokenText });
+  expect(onPartialSpokenText.mock.calls).toEqual([
+    ["[warmly] 好呀。"],
+    ["[warmly] 好呀。"],
+    ["[warmly] 好呀。"],
+    ["[warmly] 好呀。 [laughs] 这句"],
+    [reply],
+  ]);
+  expect(result.text).toBe(reply);
+  expect(requireEmbeddedAgentArgs(runEmbeddedAgent).extraSystemPrompt).toContain(
+    "including in the middle of a reply",
+  );
+});
+
 async function generated(params: Partial<VoiceResponseParams> = {}, entry?: TestSessionEntry) {
   const { runtime, runEmbeddedAgent, sessionStore } = createAgentRuntime([
     spoken("Safe response."),
@@ -203,6 +235,50 @@ async function generated(params: Partial<VoiceResponseParams> = {}, entry?: Test
 }
 
 describe("generateVoiceResponse", () => {
+  it("keeps the archived phone session intact and shares a fresh session across call turns", async () => {
+    const { runtime, runEmbeddedAgent, runWithWorkAdmission, sessionStore } = createAgentRuntime([
+      spoken("我听到了。"),
+    ]);
+    const archived = sessionEntry({ archivedAt: 123 });
+    sessionStore[defaultSessionKey] = archived;
+    runWithWorkAdmission.mockImplementation(async ({ sessionKey }, run) => {
+      if (sessionStore[sessionKey]?.archivedAt !== undefined) {
+        throw new Error(
+          `Session "${sessionKey}" is archived. Restore it before starting new work.`,
+        );
+      }
+      return await run(new AbortController().signal);
+    });
+
+    for (const userMessage of ["喂，你能听到我吗？", "我们继续吧。"]) {
+      const { result } = await runGenerateVoiceResponse([], {
+        runtime,
+        sessionKey: defaultSessionKey,
+        userMessage,
+      });
+      expect(result.text).toBe("我听到了。");
+    }
+    const firstCall = requireEmbeddedAgentArgs(runEmbeddedAgent);
+    expect(firstCall.sessionKey).toBe("agent:main:voice:call:call-123");
+    expect(runEmbeddedAgent).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ sessionKey: firstCall.sessionKey, sessionId: firstCall.sessionId }),
+    );
+    expect(sessionStore[defaultSessionKey]).toEqual(archived);
+  });
+
+  it("keeps an explicitly selected archived session blocked", async () => {
+    const { runtime, runEmbeddedAgent, runWithWorkAdmission } = createAgentRuntime([]);
+    const sessionKey = "agent:main:manual";
+    runWithWorkAdmission.mockRejectedValueOnce(
+      new Error(`Session "${sessionKey}" is archived. Restore it before starting new work.`),
+    );
+    const { result } = await runGenerateVoiceResponse([], { runtime, sessionKey });
+    expect(result.error).toContain("is archived");
+    expect(runWithWorkAdmission).toHaveBeenCalledOnce();
+    expect(runEmbeddedAgent).not.toHaveBeenCalled();
+  });
+
   it("keeps bounded audible opening context at external-user priority", async () => {
     const currentCallerSpeech = "My confirmation number is ABC-123";
     const { args } = await generated({

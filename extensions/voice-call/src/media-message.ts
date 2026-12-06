@@ -36,7 +36,9 @@ export function decodeTwilioMediaMessage(value: unknown): TwilioMediaMessage | n
     }
     case "media": {
       const media = asOptionalRecord(message.media);
-      return typeof media?.payload === "string" ? { event: "media", payload: media.payload } : null;
+      return typeof media?.payload === "string" && media.track !== "outbound"
+        ? { event: "media", payload: media.payload }
+        : null;
     }
     case "mark": {
       const mark = asOptionalRecord(message.mark);

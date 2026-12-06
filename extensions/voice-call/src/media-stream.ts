@@ -39,6 +39,7 @@ export interface MediaStreamConfig {
   resolveClientIp?: (request: IncomingMessage) => string | undefined;
   /** Validate whether to accept a media stream for the given call ID. Missing validator rejects. */
   shouldAcceptStream?: (params: { callId: string; streamSid: string; token?: string }) => boolean;
+  shouldAcceptAudio?: (callId: string, streamSid: string) => boolean;
   onTranscript?: (callId: string, transcript: string, streamSid: string) => void;
   onPartialTranscript?: (callId: string, partial: string, streamSid: string) => void;
   onConnect?: (callId: string, streamSid: string) => void;
@@ -221,7 +222,11 @@ export class MediaStreamHandler {
             break;
 
           case "media":
-            if (session && message.payload) {
+            if (
+              session &&
+              message.payload &&
+              this.config.shouldAcceptAudio?.(session.callId, session.streamSid) !== false
+            ) {
               const canonicalPayload = canonicalizeVoiceCallMediaBase64(message.payload);
               if (!canonicalPayload) {
                 break;

@@ -52,10 +52,11 @@ function buildConversationRelayElement(opts: ConversationRelayOptions): string {
   const speechModel = opts.speechModel ?? "nova-3-general";
   const interruptible = opts.interruptible ?? true;
   const dtmfDetection = opts.dtmfDetection ?? true;
+  const echoFilterAttr = opts.voice ? ' echoPromptFiltering="true"' : "";
   const greetingAttr = opts.welcomeGreeting
     ? ` welcomeGreeting="${escapeXml(opts.welcomeGreeting)}"`
     : "";
-  return `<ConversationRelay url="${escapeXml(opts.wsUrl)}" language="${escapeXml(language)}" ttsProvider="${escapeXml(ttsProvider)}" voice="${escapeXml(voice)}" transcriptionProvider="${escapeXml(transcriptionProvider)}" speechModel="${escapeXml(speechModel)}" interruptible="${interruptible}" dtmfDetection="${dtmfDetection}"${greetingAttr} />`;
+  return `<ConversationRelay url="${escapeXml(opts.wsUrl)}" language="${escapeXml(language)}" ttsProvider="${escapeXml(ttsProvider)}" voice="${escapeXml(voice)}" transcriptionProvider="${escapeXml(transcriptionProvider)}" speechModel="${escapeXml(speechModel)}" interruptible="${interruptible}" dtmfDetection="${dtmfDetection}"${echoFilterAttr}${greetingAttr} />`;
 }
 
 /**

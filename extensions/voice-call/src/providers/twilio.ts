@@ -671,7 +671,7 @@ export class TwilioProvider implements VoiceCallProvider {
       const queue = this.getHybridQueue()!;
       const wasEmpty = !queue.has(input.providerCallId);
       queue.enqueue(input.providerCallId, input.audioUrl, input.callId, input.isCurrent);
-      queue.markDone(input.providerCallId, input.endCall === true);
+      queue.markDone(input.providerCallId, input.endCall === true, input.initialGreeting);
       if (wasEmpty) {
         await queue.triggerFirst(input.providerCallId);
       }

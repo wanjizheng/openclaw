@@ -184,6 +184,7 @@ export type AnswerCallInput = CallControlInput & {
 export type PlayTtsInput = CallControlInput & {
   audioUrl?: string;
   endCall?: boolean;
+  initialGreeting?: boolean;
   isCurrent?: () => boolean;
   text: string;
   voice?: string;

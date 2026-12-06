@@ -63,6 +63,10 @@ export class HybridTwilioWebhook {
     return this.provider.hybridCr.voice ? this.relay?.openReply(callSid) : undefined;
   }
 
+  shouldBlockGreetingInput(callSid: string): boolean {
+    return this.provider.getHybridQueue()?.shouldBlockGreetingInput(callSid) ?? false;
+  }
+
   /** Execute only after the shared ingress has verified the signed POST. */
   handleAction(ctx: WebhookContext): WebhookResponsePayload | undefined {
     const query = ctx.query;

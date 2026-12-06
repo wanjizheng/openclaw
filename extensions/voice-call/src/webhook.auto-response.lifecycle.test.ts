@@ -239,6 +239,13 @@ afterEach(async () => {
 });
 
 describe("automatic phone reply ownership", () => {
+  it("speaks the generation error in Chinese after a Chinese caller turn", async () => {
+    const call = await startCall();
+    await call.speech("喂，你能听见吗？");
+    await (await responseAt(0)).fail("generation failed");
+    call.expectPlayback("我刚才没能生成回复。我们可以继续聊。");
+  });
+
   it.each(["reported", "thrown"])(
     "speaks once for a %s generation failure and accepts the next turn",
     async (kind) => {

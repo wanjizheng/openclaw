@@ -5,7 +5,6 @@ import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
 import type { PluginLogger, PluginServiceSchedulerV1 } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveConfiguredCapabilityProviderAsync } from "openclaw/plugin-sdk/provider-selection-runtime";
-import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   createWebhookInFlightLimiter,
   normalizeWebhookPath,
@@ -22,6 +21,7 @@ import type { OpenClawPluginApi } from "../api.js";
 import type { VoiceCallConfig } from "./config.js";
 import { getHeader } from "./http-headers.js";
 import type { CallManager } from "./manager.js";
+import { isOutboundGreetingPlaying } from "./manager/outbound.js";
 import type { MediaStreamConfig } from "./media-stream.js";
 import { MediaStreamHandler } from "./media-stream.js";
 import type { VoiceCallProvider } from "./providers/base.js";
@@ -180,16 +180,10 @@ export class VoiceCallWebhookServer {
     return remoteIp;
   }
 
-  private shouldSuppressBargeInForInitialMessage(call: CallRecord | undefined): boolean {
-    // Suppress only while the initial greeting is actively being played.
-    // If playback fails and the call leaves "speaking", do not block auto-response.
-    if (!call || call.direction !== "outbound" || call.state !== "speaking") {
-      return false;
-    }
-
+  private shouldSuppressBargeInForInitialMessage(call: CallRecord): boolean {
     return (
-      (call.metadata?.mode ?? "conversation") === "conversation" &&
-      Boolean(normalizeOptionalString(call.metadata?.initialMessage))
+      this.hybridTwilio?.shouldBlockGreetingInput(call.providerCallId ?? "") === true ||
+      isOutboundGreetingPlaying(call)
     );
   }
 
@@ -288,6 +282,8 @@ export class VoiceCallWebhookServer {
         }
         return true;
       },
+      shouldAcceptAudio: (providerCallId) =>
+        !this.hybridTwilio?.shouldBlockGreetingInput(providerCallId),
       onTranscript: (providerCallId, transcript, streamSid) => {
         this.logger.info(`Transcript received ${providerCallId} chars=${transcript.length}`);
         const current = this.getCurrentStream(providerCallId, streamSid);

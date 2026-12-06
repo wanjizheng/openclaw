@@ -228,7 +228,9 @@ and its [invalid detection configuration error](https://www.twilio.com/docs/api/
 ## Session scope
 
 By default, Voice Call uses `sessionScope: "per-phone"` so repeat calls from
-the same caller keep conversation memory. Set `sessionScope: "per-call"` when
+the same caller keep conversation memory. Automatic replies use a fresh
+call-scoped session if the generated per-phone session is archived. Set
+`sessionScope: "per-call"` when
 each carrier call should start with fresh context, for example reception,
 booking, IVR, or Google Meet bridge flows where the same phone number may
 represent different meetings.

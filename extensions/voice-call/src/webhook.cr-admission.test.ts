@@ -18,6 +18,7 @@ import { VoiceCallWebhookServer } from "./webhook.js";
 const mocks = vi.hoisted(() => ({
   generateVoiceResponse: vi.fn<typeof generateVoiceResponse>(),
   createTranscription: vi.fn<(request: RealtimeTranscriptionSessionCreateRequest) => void>(),
+  sendAudio: vi.fn<(audio: Buffer) => void>(),
 }));
 vi.mock("./response-generator.js", () => ({ generateVoiceResponse: mocks.generateVoiceResponse }));
 
@@ -32,7 +33,7 @@ vi.mock("./realtime-transcription.runtime.js", () => ({
         mocks.createTranscription(request);
         return {
           connect: async () => {},
-          sendAudio: () => {},
+          sendAudio: mocks.sendAudio,
           close: () => {},
           isConnected: () => true,
         };
@@ -232,6 +233,86 @@ async function fixture(crVoice?: string) {
 }
 
 describe("signed CR upgrade and reconnect boundary", () => {
+  it("keeps greeting audio out of inbound transcription until the signed playback callback", async () => {
+    const f = await fixture("fixturevoice00000000-v3-1_0.4");
+    const sid = `CA-${crypto.randomUUID()}`;
+    const body = new URLSearchParams({
+      CallSid: sid,
+      CallStatus: "in-progress",
+      Direction: "inbound",
+      From: "+15550000001",
+      To: "+15550000002",
+    }).toString();
+    try {
+      mocks.createTranscription.mockClear();
+      mocks.sendAudio.mockClear();
+      const response = await f.post(new URL(f.publicUrl), body);
+      expect(response.body).toContain('echoPromptFiltering="true"');
+      const call = f.calls.get(sid);
+      if (!call) {
+        throw new Error("Missing admitted inbound call");
+      }
+      const media = f.socket(xmlUrl(response.body, "Stream", "url"));
+      await once(media, "open");
+      const streamSid = "MZ-greeting";
+      const token = response.body.match(/<Parameter name="token" value="([^"]+)"/)?.[1];
+      media.send(
+        JSON.stringify({
+          event: "start",
+          streamSid,
+          start: { callSid: sid, customParameters: { token } },
+        }),
+      );
+      await vi.waitFor(() => expect(f.speakInitialMessage).toHaveBeenCalledWith(sid));
+      const stt = mocks.createTranscription.mock.calls[0]?.[0];
+      if (!stt) {
+        throw new Error("Missing inbound transcription session");
+      }
+      const update = vi.spyOn(f.provider, "updateCallTwiml").mockResolvedValue(undefined);
+      await f.provider.playTts({
+        callId: call.callId,
+        providerCallId: sid,
+        audioUrl: "https://relay.example.test/audio/greeting.mp3",
+        text: "这是开场白。",
+        initialGreeting: true,
+      });
+      const sendAudio = async (track: "inbound" | "outbound") => {
+        const pong = once(media, "pong");
+        media.send(
+          JSON.stringify({ event: "media", streamSid, media: { track, payload: "////" } }),
+        );
+        media.ping();
+        await pong;
+      };
+      await sendAudio("inbound");
+      stt.onSpeechStart?.();
+      stt.onTranscript("a stray opening transcript");
+      expect(mocks.sendAudio).not.toHaveBeenCalled();
+      expect(update).toHaveBeenCalledOnce();
+      expect(f.processEvent).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "call.speech" }),
+      );
+
+      const redirect = update.mock.calls[0]?.[1]?.match(/<Redirect[^>]*>([^<]+)/)?.[1];
+      if (!redirect) {
+        throw new Error("Missing signed playback callback route");
+      }
+      const done = await f.post(new URL(redirect.replaceAll("&amp;", "&")), body);
+      expect(done.body).toContain("<ConversationRelay");
+      await sendAudio("inbound");
+      expect(mocks.sendAudio).not.toHaveBeenCalled();
+      await vi.waitFor(() =>
+        expect(f.provider.getHybridQueue()?.shouldBlockGreetingInput(sid)).toBe(false),
+      );
+      await sendAudio("outbound");
+      expect(mocks.sendAudio).not.toHaveBeenCalled();
+      await sendAudio("inbound");
+      expect(mocks.sendAudio).toHaveBeenCalledOnce();
+    } finally {
+      await f.stop();
+    }
+  });
+
   it("speaks text before the model finishes and drops the rest of an interrupted turn", async () => {
     const voice = "fixturevoice00000000-v4_turbo";
     const f = await fixture(voice);
@@ -249,15 +330,16 @@ describe("signed CR upgrade and reconnect boundary", () => {
       mocks.generateVoiceResponse.mockReset();
       mocks.generateVoiceResponse
         .mockImplementationOnce(async ({ onPartialSpokenText }) => {
-          onPartialSpokenText?.("开头先播");
+          onPartialSpokenText?.("[warmly] 开头先播");
           await continueFirst.promise;
-          onPartialSpokenText?.("开头先播，旧话不要再播。");
-          return { text: "开头先播，旧话不要再播。", deliveredEarly: false };
+          onPartialSpokenText?.("[warmly] 开头先播，旧话不要再播。");
+          return { text: "[warmly] 开头先播，旧话不要再播。", deliveredEarly: false };
         })
         .mockImplementationOnce(async ({ interruptedSpeech, onPartialSpokenText }) => {
           expect(interruptedSpeech).toBe("开头");
-          onPartialSpokenText?.("接着说");
-          return { text: "接着说，新回答。", deliveredEarly: false };
+          onPartialSpokenText?.("接着说，");
+          onPartialSpokenText?.("接着说， [laughs] 这句");
+          return { text: "接着说， [laughs] 这句真有趣。", deliveredEarly: false };
         });
       const response = await f.post(new URL(f.publicUrl), body);
       expect(response.body).toContain('ttsProvider="ElevenLabs" voice="' + voice + '"');
@@ -284,7 +366,7 @@ describe("signed CR upgrade and reconnect boundary", () => {
       stt.onTranscript("第一句话");
       await vi.waitFor(() =>
         expect(frames).toEqual([
-          { type: "text", token: "开头先播", last: false, interruptible: true },
+          { type: "text", token: "[warmly] 开头先播", last: false, interruptible: true },
         ]),
       );
       relay.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "开头" }));
@@ -293,16 +375,17 @@ describe("signed CR upgrade and reconnect boundary", () => {
       stt.onTranscript("插话以后的新问题");
       await vi.waitFor(() =>
         expect(frames).toEqual([
-          { type: "text", token: "开头先播", last: false, interruptible: true },
-          { type: "text", token: "接着说", last: false, interruptible: true },
-          { type: "text", token: "，新回答。", last: true, interruptible: true },
+          { type: "text", token: "[warmly] 开头先播", last: false, interruptible: true },
+          { type: "text", token: "接着说，", last: false, interruptible: true },
+          { type: "text", token: " [laughs] 这句", last: false, interruptible: true },
+          { type: "text", token: "真有趣。", last: true, interruptible: true },
         ]),
       );
       expect(f.speak).not.toHaveBeenCalled();
       expect(f.processEvent).toHaveBeenCalledWith(
         expect.objectContaining({
           type: "call.assistant-speech",
-          transcript: "接着说，新回答。",
+          transcript: "接着说， [laughs] 这句真有趣。",
         }),
       );
     } finally {

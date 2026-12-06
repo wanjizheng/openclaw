@@ -73,13 +73,43 @@ function localPathToPublicUrl(localPath: string, config: VoiceCallConfig): strin
  * Synthesize the given text via the `sag` CLI (ElevenLabs v3 by default).
  * Returns true on success (output file exists).
  */
-async function synthesizeWithSag(text: string, outputPath: string): Promise<boolean> {
+async function synthesizeWithSag(
+  text: string,
+  outputPath: string,
+  voiceConfig: VoiceCallConfig,
+): Promise<boolean> {
   const voiceId = process.env.SAG_VOICE_ID?.trim() || "9lHjugDhwqoxA5MhX0az";
   const modelId = process.env.SAG_MODEL_ID?.trim() || "eleven_v3";
   const timeoutMs = Number(process.env.SAG_TIMEOUT_MS || "15000");
+  const relayVoice = voiceConfig.streaming?.providers?.twilio?.voice;
+  const sharedSettings =
+    modelId === "eleven_v3" && typeof relayVoice === "string"
+      ? /^([a-zA-Z0-9]{20})-v3-(?:1(?:\.0{1,2})?_)?([01](?:\.\d{1,2})?)_([01](?:\.\d{1,2})?)$/.exec(
+          relayVoice,
+        )
+      : null;
+  const [, relayVoiceId, stability, similarity] = sharedSettings ?? [];
+  const voiceSettings =
+    relayVoiceId === voiceId &&
+    stability &&
+    similarity &&
+    Number(stability) <= 1 &&
+    Number(similarity) <= 1
+      ? ["--stability", stability, "--similarity", similarity]
+      : [];
 
   return await new Promise<boolean>((resolve) => {
-    const args = ["speak", "-v", voiceId, "--model-id", modelId, "--output", outputPath, text];
+    const args = [
+      "speak",
+      "-v",
+      voiceId,
+      "--model-id",
+      modelId,
+      "--output",
+      outputPath,
+      ...voiceSettings,
+      text,
+    ];
     const proc = spawn("sag", args, { stdio: ["ignore", "pipe", "pipe"] });
 
     let stderr = "";
@@ -133,7 +163,7 @@ async function generateHybridAudioFile(params: {
     const fileName = `${callTag}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.mp3`;
     const destPath = path.join(outputDir, fileName);
 
-    const sagOk = await synthesizeWithSag(params.text, destPath);
+    const sagOk = await synthesizeWithSag(params.text, destPath, params.voiceConfig);
     if (sagOk) {
       chmodSync(destPath, 0o644);
       return destPath;

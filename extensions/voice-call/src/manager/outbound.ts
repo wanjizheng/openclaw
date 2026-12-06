@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import { normalizeAgentId } from "openclaw/plugin-sdk/routing";
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   resolveVoiceCallEffectiveConfig,
   resolveVoiceCallNumberRouteKeyForCall,
@@ -278,6 +279,7 @@ export async function initiateCall(
 
 export type SpeakOptions = {
   endCall?: boolean;
+  initialGreeting?: boolean;
   preGeneratedAudioUrl?: string;
   listenAfterPlayback?: boolean;
   turnToken?: string;
@@ -359,6 +361,7 @@ export async function speak(
     await provider.playTts({
       audioUrl,
       endCall: options?.endCall,
+      ...(options?.initialGreeting ? { initialGreeting: true } : {}),
       isCurrent: options?.isCurrent,
       callId,
       providerCallId: call.providerCallId ?? providerCallId,
@@ -425,6 +428,15 @@ export async function sendDtmf(
   }
 }
 
+export function isOutboundGreetingPlaying(call: CallRecord): boolean {
+  return (
+    call.direction === "outbound" &&
+    call.state === "speaking" &&
+    (call.metadata?.mode ?? "conversation") === "conversation" &&
+    Boolean(normalizeOptionalString(call.metadata?.initialMessage))
+  );
+}
+
 export async function speakInitialMessage(
   ctx: CallManagerContext,
   providerCallId: string,
@@ -465,6 +477,7 @@ export async function speakInitialMessage(
   try {
     console.log(`[voice-call] Speaking initial message for call ${call.callId} (mode: ${mode})`);
     const result = await speak(ctx, call.callId, initialMessage, {
+      initialGreeting: mode === "conversation",
       listenAfterPlayback: mode === "conversation" && ctx.provider?.name === "twilio",
       preGeneratedAudioUrl:
         typeof call.metadata?.initialMessageAudioUrl === "string"

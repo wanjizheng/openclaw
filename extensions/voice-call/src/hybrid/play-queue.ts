@@ -25,6 +25,7 @@ export type HybridPlayQueueEntry = {
   drained: number;
   done: boolean;
   endCall: boolean;
+  blockGreetingInputUntil?: number;
   callId?: string;
   /** Bumped on barge-in to invalidate in-flight redirects. */
   generation: number;
@@ -45,6 +46,7 @@ export type CallUpdateApi = {
 export class HybridPlayQueue {
   private readonly queues = new Map<string, HybridPlayQueueEntry>();
   private readonly interrupted = new Set<string>();
+  private readonly greetingEchoTail = new Map<string, number>();
 
   constructor(private readonly api: CallUpdateApi) {}
 
@@ -62,6 +64,16 @@ export class HybridPlayQueue {
   /** Whether a queue exists for this call (even if empty/aborted). */
   has(callSid: string): boolean {
     return this.queues.has(callSid);
+  }
+
+  shouldBlockGreetingInput(callSid: string): boolean {
+    const until =
+      this.queues.get(callSid)?.blockGreetingInputUntil ?? this.greetingEchoTail.get(callSid);
+    if (until !== undefined && performance.now() < until) {
+      return true;
+    }
+    this.greetingEchoTail.delete(callSid);
+    return false;
   }
 
   /** Queue a sentence's public audio URL. */
@@ -89,11 +101,15 @@ export class HybridPlayQueue {
   }
 
   /** Mark all sentences queued — no more will follow for this turn. */
-  markDone(callSid: string, endCall = false): void {
+  markDone(callSid: string, endCall = false, initialGreeting = false): void {
     const q = this.queues.get(callSid);
     if (q) {
       q.done = true;
       q.endCall = endCall;
+      if (initialGreeting) {
+        // A missing Twilio playback callback must not leave input muted for the whole call.
+        q.blockGreetingInputUntil = performance.now() + 30_000;
+      }
     }
   }
 
@@ -101,6 +117,7 @@ export class HybridPlayQueue {
   clear(callSid: string): void {
     this.queues.delete(callSid);
     this.interrupted.delete(callSid);
+    this.greetingEchoTail.delete(callSid);
   }
 
   /**
@@ -253,6 +270,10 @@ export class HybridPlayQueue {
     // All sentences played → resume CR
     if (q?.done) {
       this.clear(callSid);
+      if (q.blockGreetingInputUntil !== undefined) {
+        // Give delayed phone audio a short tail while Twilio reconnects Relay.
+        this.greetingEchoTail.set(callSid, performance.now() + 300);
+      }
       console.log(`[voice-call][hybrid] All sentences played, resuming CR for ${callSid}`);
       return resume();
     }

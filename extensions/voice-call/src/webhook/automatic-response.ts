@@ -152,7 +152,16 @@ export async function handleAutomaticVoiceResponse(params: {
         sendRelay(streamed, true);
       }
     } else if (!delivered && response.isCurrent()) {
-      await speakResponse("Sorry, I hit a problem working out a response. Please try again.");
+      const opening = call.transcript.find((entry) => entry.speaker === "bot")?.text ?? "";
+      const languageSample = `${userMessage} ${opening}`;
+      const chinese =
+        /\p{Script=Han}/u.test(languageSample) &&
+        !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(languageSample);
+      await speakResponse(
+        chinese
+          ? "我刚才没能生成回复。我们可以继续聊。"
+          : "Sorry, I hit a problem working out a response. Please try again.",
+      );
     }
   } finally {
     response.release();
