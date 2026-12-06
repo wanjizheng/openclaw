@@ -4,7 +4,11 @@ import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { VoiceCallConfig, VoiceCallCoreSessionConfig } from "./config.js";
 import type { CallEndResult, CallManagerContext, StreamSessionIssuer } from "./manager/context.js";
-import { processEvent as processManagerEvent, type ProcessEventResult } from "./manager/events.js";
+import {
+  isCallAdmitted,
+  processEvent as processManagerEvent,
+  type ProcessEventResult,
+} from "./manager/events.js";
 import { getCallByProviderCallId as getCallByProviderCallIdFromMaps } from "./manager/lookup.js";
 import {
   continueCall as continueCallWithContext,
@@ -39,7 +43,10 @@ import {
 } from "./types.js";
 import { resolveUserPath } from "./utils.js";
 
-function markRestoredCallSkipped(call: CallRecord, endReason: "completed" | "timeout"): void {
+function markRestoredCallSkipped(
+  call: CallRecord,
+  endReason: "completed" | "timeout" | "hangup-bot",
+): void {
   call.endedAt = Date.now();
   call.endReason = endReason;
   call.state = endReason;
@@ -337,12 +344,13 @@ export class CallManager {
 
   /**
    * Verify persisted calls with the provider before restoring.
-   * Calls without providerCallId or older than maxDurationSeconds are skipped.
+   * Calls without providerCallId, older than maxDurationSeconds or no longer
+   * admitted by the current inbound policy are skipped.
    * Transient provider errors keep the call (rely on timer fallback).
    */
   private async finalizeRestoredCall(
     call: CallRecord,
-    reason: "completed" | "timeout",
+    reason: "completed" | "timeout" | "hangup-bot",
   ): Promise<void> {
     const next = copyCallRecord(call);
     markRestoredCallSkipped(next, reason);
@@ -367,6 +375,7 @@ export class CallManager {
     const verifyTasks: Promise<void>[] = [];
     let skippedNoProviderCallId = 0;
     let skippedOlderThanMaxDuration = 0;
+    let skippedNotAdmitted = 0;
     const skippedTerminalStatuses = new Map<string, number>();
     let keptVerifiedActive = 0;
     let keptUnknownProviderStatus = 0;
@@ -392,13 +401,26 @@ export class CallManager {
           continue;
         }
 
-        // Skip calls older than maxDurationSeconds (time-based fallback)
+        // Skip calls older than maxDurationSeconds (time-based fallback) or no longer admitted.
         const maxAgeMs = resolveVoiceCallSecondsTimerDelayMs(
           resolveCallMaxDurationSeconds(call, this.config.maxDurationSeconds),
         );
-        if (now - (call.answeredAt ?? call.startedAt) > maxAgeMs) {
-          skippedOlderThanMaxDuration += 1;
-          await this.finalizeRestoredCall(call, "timeout");
+        const expired = now - (call.answeredAt ?? call.startedAt) > maxAgeMs;
+        if (
+          expired ||
+          !isCallAdmitted(this.config, {
+            direction: call.direction,
+            from: call.from,
+            isCallback: typeof call.metadata?.callbackOfCallId === "string",
+          })
+        ) {
+          const reason = expired ? "timeout" : "hangup-bot";
+          if (expired) {
+            skippedOlderThanMaxDuration += 1;
+          } else {
+            skippedNotAdmitted += 1;
+          }
+          await this.finalizeRestoredCall(call, reason);
           if (this.closing) {
             break;
           }
@@ -406,11 +428,11 @@ export class CallManager {
             .hangupCall({
               callId,
               providerCallId: call.providerCallId,
-              reason: "timeout",
+              reason,
             })
             .catch((err: unknown) => {
               console.warn(
-                `[voice-call] Failed to hang up expired restored call ${callId}:`,
+                `[voice-call] Failed to hang up skipped restored call ${callId}:`,
                 err instanceof Error ? err.message : String(err),
               );
             });
@@ -456,6 +478,7 @@ export class CallManager {
     const summaries = [
       ["Skipped", skippedNoProviderCallId, "with no providerCallId"],
       ["Skipped", skippedOlderThanMaxDuration, "older than maxDurationSeconds"],
+      ["Skipped", skippedNotAdmitted, "no longer admitted by inbound policy"],
       ...[...skippedTerminalStatuses]
         .toSorted(([a], [b]) => a.localeCompare(b))
         .map(([status, count]) => ["Skipped", count, `with provider status: ${status}`] as const),

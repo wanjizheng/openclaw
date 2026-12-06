@@ -1396,7 +1396,8 @@ jobs:
       contents: write
       id-token: write
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    # Child waits plus up to one hour each of core visibility and final npm readback.
+    timeout-minutes: 270
     environment: npm-release
     steps:
       - name: Checkout release SHA
@@ -2202,15 +2203,16 @@ jobs:
             exit 0
           fi
           # Verify every original qualified package after the child settles. Only
-          # the exact operator-approved deferrals may remain unpublished.
+          # authenticated ENEEDAUTH checkpoints or operator-approved deferrals may remain unpublished.
           if [[ -n "${PREPARED_NPM_ARTIFACT:-}" ]]; then
-            node --input-type=module <<'NODE'
+            node --import tsx --input-type=module <<'NODE'
           import { main } from './.release-harness/scripts/plugin-npm-prepared-release.mjs';
           const env = process.env;
           await main(['load', '--report-capacity', 'true', '--source-sha', env.TARGET_SHA, '--selection-mode', 'all-publishable',
             '--npm-dist-tag', env.RELEASE_NPM_DIST_TAG === 'extended-stable' ? 'extended-stable' : 'default',
             '--require-published', 'true',
             '--core-deferral-parent', 'true',
+            '--plugin-npm-child-run', env.CHILD_PLUGIN_NPM_RUN_ID,
             '--cache-dir', env.RUNNER_TEMP + '/core-roster-downloads',
             '--output-dir', env.RUNNER_TEMP + '/core-roster-packages',
             '--output', env.RUNNER_TEMP + '/core-roster.json',
