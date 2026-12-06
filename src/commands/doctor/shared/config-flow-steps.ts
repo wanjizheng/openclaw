@@ -6,6 +6,10 @@ import {
   setDeferredPluginMigrationConfigFacts,
 } from "../../../config/deferred-plugin-migration-config.js";
 import { restoreEnvVarRefsFromResolved } from "../../../config/env-preserve.js";
+import {
+  resolveDestructiveConfigPaths,
+  type ConfigPath,
+} from "../../../config/io.destructive-paths.js";
 import { coerceConfig } from "../../../config/io.read-helpers.js";
 import { projectAuthoredAgentRosterForWrite } from "../../../config/io.write-prepare.js";
 import { formatConfigIssueLines } from "../../../config/issue-format.js";
@@ -60,6 +64,7 @@ export function applyLegacyCompatibilityStep(params: {
   state: DoctorConfigMutationState;
   issueLines: string[];
   changeLines: string[];
+  removedPaths: ConfigPath[];
   partiallyValid?: boolean;
   blocksWrite?: boolean;
 } {
@@ -68,6 +73,7 @@ export function applyLegacyCompatibilityStep(params: {
       state: params.state,
       issueLines: [],
       changeLines: [],
+      removedPaths: [],
     };
   }
 
@@ -90,6 +96,7 @@ export function applyLegacyCompatibilityStep(params: {
         `- ${otelPath}: Doctor cannot safely rewrite this $include ownership.${targets} No config files were changed.`,
       ],
       changeLines: [],
+      removedPaths: [],
       blocksWrite: true,
     };
   }
@@ -135,6 +142,13 @@ export function applyLegacyCompatibilityStep(params: {
     },
     issueLines: [...issueLines, ...(warnings ?? [])],
     changeLines: changes,
+    removedPaths: migrationCandidate
+      ? resolveDestructiveConfigPaths(
+          params.snapshot.sourceConfigBeforeMigrations ??
+            (hasAuthoredIncludes ? params.snapshot.sourceConfig : params.snapshot.parsed),
+          migrationCandidate,
+        )
+      : [],
     partiallyValid: partiallyValid === true ? true : undefined,
   };
 }
@@ -150,10 +164,11 @@ export async function applyRetiredConfigStep(params: {
     heartbeatMigrationDeferred?: true;
     cronStoreSelectionUnresolved?: true;
   };
-}): Promise<DoctorConfigMutationState> {
+}): Promise<{ state: DoctorConfigMutationState; removedPaths: ConfigPath[] }> {
   let state = params.state;
+  let removedPaths: ConfigPath[] = [];
   if (params.preflight?.heartbeatMigrationDeferred) {
-    return state;
+    return { state, removedPaths };
   }
   if (params.shouldRepair && !params.preflight?.cronStoreSelectionUnresolved) {
     const { tryProjectRetiredHeartbeatConfig } = await import("../../doctor-heartbeat-legacy.js");
@@ -162,6 +177,7 @@ export async function applyRetiredConfigStep(params: {
       ? await retireHeartbeatWithDoctor(state.candidate)
       : undefined;
     if (retiredConfig && JSON.stringify(retiredConfig) !== JSON.stringify(state.candidate)) {
+      removedPaths = resolveDestructiveConfigPaths(state.candidate, retiredConfig);
       const mutation = {
         config: retiredConfig,
         changes: ["Retired heartbeat configuration after ordinary automation data was verified."],
@@ -183,7 +199,7 @@ export async function applyRetiredConfigStep(params: {
     ),
   );
   if (unknown.removed.length === 0) {
-    return state;
+    return { state, removedPaths };
   }
   const protectedAuth = protectActiveAuthProfileConfig({
     before: state.candidate,
@@ -207,7 +223,20 @@ export async function applyRetiredConfigStep(params: {
   if (protectedAuth.warnings.length > 0) {
     note(protectedAuth.warnings.join("\n"), "Doctor warnings");
   }
-  return state;
+  return { state, removedPaths: [...removedPaths, ...unknown.removedPaths] };
+}
+
+export function doctorWriteAuthority(
+  shouldWrite: boolean,
+  ...migrationPaths: ConfigPath[][]
+): { allowConfigSizeDropOnWrite?: true; authorizedDestructivePaths?: ConfigPath[] } {
+  if (!shouldWrite) {
+    return {};
+  }
+  const authorizedDestructivePaths = migrationPaths.flat();
+  return authorizedDestructivePaths.length > 0
+    ? { allowConfigSizeDropOnWrite: true, authorizedDestructivePaths }
+    : {};
 }
 
 export type DoctorConfigReferenceSource = {

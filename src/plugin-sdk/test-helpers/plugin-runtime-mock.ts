@@ -19,6 +19,7 @@ import {
   implicitMentionKindWhen,
   resolveInboundMentionDecision,
 } from "../channel-mention-gating.js";
+import { createPluginAgentIdentityRuntimeMock } from "./plugin-runtime-agent-identity-mock.js";
 import { createPluginGatewayRuntimeMock } from "./plugin-runtime-gateway-mock.js";
 import { createGenericMock } from "./plugin-runtime-generic-mock.js";
 import { createPluginInboundRuntimeMock } from "./plugin-runtime-inbound-mock.js";
@@ -147,9 +148,7 @@ export function createPluginRuntimeMock(overrides: PluginRuntimeMockOverrides = 
       resolveAgentWorkspaceDir: vi.fn<PluginRuntime["agent"]["resolveAgentWorkspaceDir"]>(
         () => "/tmp/workspace",
       ),
-      resolveAgentIdentity: vi.fn<PluginRuntime["agent"]["resolveAgentIdentity"]>(() => ({
-        name: "test-agent",
-      })),
+      ...createPluginAgentIdentityRuntimeMock(),
       resolveSessionCatalogCreateTarget: vi.fn<
         PluginRuntime["agent"]["resolveSessionCatalogCreateTarget"]
       >(resolveAgentCatalogCreateTarget),

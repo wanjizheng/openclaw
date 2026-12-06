@@ -1,5 +1,6 @@
 import type { DeferredPluginMigration } from "../infra/deferred-plugin-migrations.js";
 import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.js";
+import type { ConfigPath } from "./io.destructive-paths.js";
 import type { ConfigIoDeps, ConfigSnapshotReadMeasure } from "./io.read.types.js";
 import type { ConfigMutationBase } from "./mutation-types.js";
 import type {
@@ -83,6 +84,8 @@ export type ConfigWriteOptions = {
   allowDestructiveWrite?: boolean;
   /** Allow an intentional size drop while retaining other destructive guards. */
   allowConfigSizeDrop?: boolean;
+  /** Typed path prefixes supplied by the named migration owning an intentional size drop. */
+  authorizedDestructivePaths?: readonly ConfigPath[];
   /** Suppress human-readable overwrite and anomaly logs. */
   skipOutputLogs?: boolean;
   /** Runtime reload intent for committed-write observers. */

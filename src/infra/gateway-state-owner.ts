@@ -17,6 +17,7 @@ import {
   createColdAdmissionBudget,
   type ColdAdmissionOptions,
 } from "./gateway-state-owner-cold-admission.js";
+import * as ownerDiagnostics from "./gateway-state-owner-diagnostics.js";
 import {
   resolveStateOwnerIdentity,
   resolveStateOwnerIdentityAsync,
@@ -558,11 +559,7 @@ function assertStateDatabaseReadAtOwnerPath(
     return;
   }
   if (!hasPhysicalOwnership(owner)) {
-    // A recorded loss already names the lock and the restart step; rethrow it unwrapped.
-    owner.lost.signal.throwIfAborted();
-    throw new Error(
-      `OpenClaw state ownership at ${databasePath} was lost: owner lock was removed or replaced; restart the Gateway.`,
-    );
+    throw ownerDiagnostics.unavailable(databasePath, owner);
   }
   readOwnerPaths.set(key, owner);
 }
@@ -693,10 +690,7 @@ function assertStateDatabaseAccessAtOwnerPath(
   const local = owners.get(identity.key);
   if (local) {
     if (!hasPhysicalOwnership(local)) {
-      local.lost.signal.throwIfAborted();
-      throw new Error(
-        `OpenClaw state ownership at ${databasePath} was lost: owner lock was removed or replaced; restart the Gateway.`,
-      );
+      throw ownerDiagnostics.unavailable(databasePath, local);
     }
     const role = local.payload.role ?? "gateway";
     if (!local.accepting || (role !== "gateway" && role !== "agent-embedded")) {

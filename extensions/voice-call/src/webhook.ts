@@ -1,15 +1,11 @@
 import http from "node:http";
 import { URL } from "node:url";
 import { promisify } from "node:util";
-import { pruneMapToMaxSize } from "openclaw/plugin-sdk/collection-runtime";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
 import type { PluginLogger, PluginServiceSchedulerV1 } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveConfiguredCapabilityProviderAsync } from "openclaw/plugin-sdk/provider-selection-runtime";
-import {
-  normalizeOptionalString,
-  normalizeStringEntries,
-} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   createWebhookInFlightLimiter,
   normalizeWebhookPath,
@@ -34,17 +30,20 @@ import type { MediaStreamConfig } from "./media-stream.js";
 import { MediaStreamHandler } from "./media-stream.js";
 import type { VoiceCallProvider } from "./providers/base.js";
 import type { TwilioProvider } from "./providers/twilio.js";
-import { normalizeProxyIp } from "./proxy-ip.js";
+import { normalizeProxyIp, resolveForwardedClientIp } from "./proxy-ip.js";
 import { resolveCallAgentId } from "./resolve-call-agent-id.js";
 import type { CallRecord, NormalizedEvent, WebhookContext } from "./types.js";
 import type { WebhookResponsePayload } from "./webhook.types.js";
+import { HybridTwilioWebhook } from "./webhook/hybrid-twilio.js";
 import type { RealtimeCallHandler } from "./webhook/realtime-handler.js";
 import {
   acceptRealtimeInboundRequest,
   getRealtimeTwimlParams,
 } from "./webhook/realtime-inbound-admission.js";
+import { normalizeWebhookResponse, WebhookResponseCache } from "./webhook/response-cache.js";
 import { startStaleCallReaper } from "./webhook/stale-call-reaper.js";
 import { StreamDisconnectGrace } from "./webhook/stream-disconnect-grace.js";
+import { appendRecentTalkEventMetadata } from "./webhook/talk-event-metadata.js";
 
 const MAX_WEBHOOK_BODY_BYTES = WEBHOOK_BODY_READ_DEFAULTS.preAuth.maxBytes;
 const WEBHOOK_BODY_TIMEOUT_MS = WEBHOOK_BODY_READ_DEFAULTS.preAuth.timeoutMs;
@@ -62,28 +61,6 @@ function buildRequestUrl(requestUrl: string | undefined): URL {
   return new URL(requestUrl ?? "/", "http://localhost");
 }
 
-function resolveForwardedClientIp(
-  request: http.IncomingMessage,
-  normalizedTrustedProxyIps: ReadonlySet<string>,
-): string | undefined {
-  const forwardedFor = getHeader(request.headers, "x-forwarded-for");
-  if (forwardedFor) {
-    const forwardedIps = normalizeStringEntries(forwardedFor.split(","));
-    if (forwardedIps.length > 0) {
-      for (let index = forwardedIps.length - 1; index >= 0; index -= 1) {
-        const hop = forwardedIps[index];
-        if (!normalizedTrustedProxyIps.has(normalizeProxyIp(hop) ?? "")) {
-          return hop;
-        }
-      }
-      return forwardedIps[0];
-    }
-  }
-
-  const realIp = getHeader(request.headers, "x-real-ip")?.trim();
-  return realIp || undefined;
-}
-
 function buildTwilioResponse(content = ""): WebhookResponsePayload {
   return {
     statusCode: 200,
@@ -91,15 +68,6 @@ function buildTwilioResponse(content = ""): WebhookResponsePayload {
     body: `<?xml version="1.0" encoding="UTF-8"?><Response>${content}</Response>`,
   };
 }
-
-const WEBHOOK_REPLAY_RESPONSE_TTL_MS = 10 * 60 * 1000;
-const WEBHOOK_REPLAY_RESPONSE_MAX_ENTRIES = 10_000;
-const WEBHOOK_REPLAY_RESPONSE_PRUNE_INTERVAL = 64;
-
-type CachedWebhookResponse = {
-  expiresAt: number;
-  response: Promise<WebhookResponsePayload>;
-};
 
 export class VoiceCallWebhookServer {
   private server: http.Server | null = null;
@@ -116,8 +84,8 @@ export class VoiceCallWebhookServer {
   // Revoke pending transcript replies before persistence has created a response guard.
   private readonly streamSpeechGenerations = new WeakMap<CallRecord, symbol>();
   private realtimeHandler: RealtimeCallHandler | null = null;
-  private replayResponses = new Map<string, CachedWebhookResponse>();
-  private replayResponseCacheCalls = 0;
+  private readonly replayResponses: WebhookResponseCache;
+  private readonly hybridTwilio?: HybridTwilioWebhook;
 
   constructor(
     private readonly scheduler: PluginServiceSchedulerV1,
@@ -129,6 +97,16 @@ export class VoiceCallWebhookServer {
     logger?: PluginLogger,
   ) {
     this.config = config;
+    this.replayResponses = new WebhookResponseCache(provider.name);
+    if (provider.name === "twilio" && this.config.streaming.hybridMode) {
+      // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
+      this.hybridTwilio = new HybridTwilioWebhook(
+        provider as TwilioProvider,
+        manager,
+        scheduler,
+        config.streaming.crPath,
+      );
+    }
     const rawLogger = logger ?? {
       info: console.log,
       warn: console.warn,
@@ -230,6 +208,7 @@ export class VoiceCallWebhookServer {
     if (this.provider.name !== "twilio") {
       return undefined;
     }
+    // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
     const provider = this.provider as TwilioProvider;
     const call = this.manager.getCallByProviderCallId(providerCallId);
     return call && provider.hasRegisteredStream(providerCallId, streamSid)
@@ -245,7 +224,13 @@ export class VoiceCallWebhookServer {
     const generation = Symbol("stream speech");
     this.streamSpeechGenerations.set(current.call, generation);
     this.manager.invalidateAutoResponse(current.call);
-    current.provider.clearTtsQueue(providerCallId);
+    if (current.provider.isHybridMode && current.provider.hasActiveHybridQueue(providerCallId)) {
+      void current.provider
+        .abortHybridPlay(providerCallId)
+        .catch((error: unknown) => this.logger.warn(`Hybrid interrupt failed: ${String(error)}`));
+    } else {
+      current.provider.clearTtsQueue(providerCallId);
+    }
     return generation;
   }
 
@@ -304,6 +289,7 @@ export class VoiceCallWebhookServer {
         if (!call) {
           return false;
         }
+        // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
         const twilio = this.provider as TwilioProvider;
         if (!twilio.isValidStreamToken(callId, token)) {
           this.logger.warn(`Rejecting media stream: invalid token for ${callId}`);
@@ -354,6 +340,20 @@ export class VoiceCallWebhookServer {
         this.logger.info(`Partial transcript ${callId} chars=${partial.length}`);
         this.interruptStreamReply(callId, streamSid);
       },
+      onTalkEvent: (providerCallId, streamSid, event) => {
+        const current = this.getCurrentStream(providerCallId, streamSid);
+        if (current) {
+          void this.manager
+            .updateCallMetadata(current.call, (metadata) =>
+              this.getCurrentStream(providerCallId, streamSid)
+                ? appendRecentTalkEventMetadata(metadata, event)
+                : metadata,
+            )
+            .catch((error: unknown) => {
+              this.logger.warn(`Failed to update stream call metadata: ${String(error)}`);
+            });
+        }
+      },
       onConnect: (callId, streamSid) => {
         this.logger.info(`Media stream connected: ${callId} -> ${streamSid}`);
         this.streamDisconnectGrace.connect(callId, streamSid);
@@ -363,6 +363,7 @@ export class VoiceCallWebhookServer {
         }
 
         if (this.provider.name === "twilio") {
+          // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
           (this.provider as TwilioProvider).registerCallStream(callId, streamSid);
         }
       },
@@ -377,6 +378,7 @@ export class VoiceCallWebhookServer {
       onDisconnect: (callId, streamSid) => {
         this.logger.info(`Media stream disconnected: ${callId} (${streamSid})`);
         if (this.provider.name === "twilio") {
+          // SAFETY: the provider factory binds the twilio name to TwilioProvider; callers check that name before using this capability.
           const twilio = this.provider as TwilioProvider;
           twilio.unregisterCallStream(callId, streamSid);
           const call = this.manager.getCallByProviderCallId(callId);
@@ -430,7 +432,13 @@ export class VoiceCallWebhookServer {
             this.realtimeHandler.handleWebSocketUpgrade(request, socket, head);
             return;
           }
-          if (path === streamPath && this.mediaStreamHandler) {
+          if (this.hybridTwilio?.handleUpgrade(path, request, socket, head)) {
+            return;
+          }
+          if (
+            (path === streamPath || path?.startsWith(`${streamPath}/`)) &&
+            this.mediaStreamHandler
+          ) {
             this.mediaStreamHandler.handleUpgrade(request, socket, head);
           } else {
             // HTTP relinquishes upgraded sockets; own errors while the 404 flushes.
@@ -479,6 +487,7 @@ export class VoiceCallWebhookServer {
     const server = this.server;
     const serverClosePromise = server ? promisify(server.close.bind(server))() : Promise.resolve();
     this.startPromise = null;
+    this.hybridTwilio?.close();
     this.streamDisconnectGrace.close();
     const reaperStopped = this.stopStaleCallReaper?.();
     this.stopStaleCallReaper = null;
@@ -492,6 +501,7 @@ export class VoiceCallWebhookServer {
         this.realtimeHandler?.close(serverClosePromise) ?? Promise.resolve(),
       ]);
 
+      this.hybridTwilio?.close();
       this.streamDisconnectGrace.close();
       if (this.server === server) {
         this.server = null;
@@ -640,7 +650,7 @@ export class VoiceCallWebhookServer {
       const isReplay = Boolean(verification.isReplay);
       if (isReplay) {
         this.logger.warn("Replay detected; skipping event side effects");
-        const cachedResponse = await this.getCachedReplayResponse(verification.verifiedRequestKey);
+        const cachedResponse = await this.replayResponses.get(verification.verifiedRequestKey);
         if (cachedResponse) {
           return cachedResponse;
         }
@@ -650,6 +660,10 @@ export class VoiceCallWebhookServer {
       }
 
       const buildResponse = async (): Promise<WebhookResponsePayload> => {
+        const hybridAction = this.hybridTwilio?.handleAction(ctx);
+        if (hybridAction) {
+          return hybridAction;
+        }
         const initialTwiML = this.provider.consumeInitialTwiML?.(ctx);
         if (initialTwiML !== undefined && initialTwiML !== null) {
           const params = new URLSearchParams(ctx.rawBody);
@@ -695,86 +709,36 @@ export class VoiceCallWebhookServer {
           return this.realtimeHandler!.buildTwiMLPayload(req, realtimeParams, callSid);
         }
 
-        const parsed = this.provider.parseWebhookEvent(ctx, {
-          verifiedRequestKey: verification.verifiedRequestKey,
-        });
+        const parseOptions = { verifiedRequestKey: verification.verifiedRequestKey };
+        const parsed =
+          this.hybridTwilio?.parseEvent(ctx, parseOptions) ??
+          this.provider.parseWebhookEvent(ctx, parseOptions);
         if (!isReplay && (await this.processParsedEvents(parsed.events))) {
           verification.releaseReplay?.();
         }
 
-        return {
-          statusCode: parsed.statusCode ?? 200,
-          headers: parsed.providerResponseHeaders,
-          body: parsed.providerResponseBody ?? "OK",
-        };
+        this.hybridTwilio?.completeResponse(ctx, parsed);
+        return normalizeWebhookResponse(parsed);
       };
 
       if (isReplay) {
         return await buildResponse();
       }
 
-      return await this.cacheReplayResponse(
+      return await this.replayResponses.cache(
         verification.verifiedRequestKey,
         buildResponse,
         verification.releaseReplay,
+        this.hybridTwilio &&
+          !this.config.skipSignatureVerification &&
+          typeof ctx.query?.crAction === "string" &&
+          ctx.query.crAction.length > 0
+          ? "exact-cr-action"
+          : "token-free",
       );
     } finally {
       this.webhookInFlightLimiter.release(inFlightKey);
     }
-  }
-
-  private pruneReplayResponses(now: number): void {
-    for (const [key, entry] of this.replayResponses) {
-      if (entry.expiresAt <= now) {
-        this.replayResponses.delete(key);
-      }
-    }
-    pruneMapToMaxSize(this.replayResponses, WEBHOOK_REPLAY_RESPONSE_MAX_ENTRIES);
-  }
-
-  private async getCachedReplayResponse(key: string): Promise<WebhookResponsePayload | null> {
-    const now = Date.now();
-    const entry = this.replayResponses.get(key);
-    if (!entry) {
-      return null;
-    }
-    if (entry.expiresAt <= now) {
-      this.replayResponses.delete(key);
-      return null;
-    }
-    return await entry.response;
-  }
-
-  private async cacheReplayResponse(
-    key: string,
-    buildResponse: () => Promise<WebhookResponsePayload>,
-    releaseReplay?: () => void,
-  ): Promise<WebhookResponsePayload> {
-    const now = Date.now();
-    this.replayResponseCacheCalls += 1;
-    if (this.replayResponseCacheCalls % WEBHOOK_REPLAY_RESPONSE_PRUNE_INTERVAL === 0) {
-      this.pruneReplayResponses(now);
-    }
-
-    const ownerResponse = buildResponse().catch((err: unknown) => {
-      if (this.replayResponses.get(key) === cachedEntry) {
-        this.replayResponses.delete(key);
-      }
-      releaseReplay?.();
-      throw err;
-    });
-    // Twilio owners receive the real one-time TwiML; waiters only see token-free XML.
-    const response = ownerResponse.then((payload) =>
-      this.provider.name === "twilio" ? buildTwilioResponse() : payload,
-    );
-    // Preserve rejection for concurrent waiters without creating an orphaned rejection.
-    void response.catch(() => {});
-    const cachedEntry = { expiresAt: now + WEBHOOK_REPLAY_RESPONSE_TTL_MS, response };
-    this.replayResponses.set(key, cachedEntry);
-    if (this.replayResponses.size > WEBHOOK_REPLAY_RESPONSE_MAX_ENTRIES) {
-      this.pruneReplayResponses(now);
-    }
-    return await ownerResponse;
   }
 
   private verifyPreAuthWebhookHeaders(headers: http.IncomingHttpHeaders): string | undefined {
@@ -878,8 +842,15 @@ export class VoiceCallWebhookServer {
     let delivered = false;
     const speakResponse = async (text: string): Promise<boolean> => {
       this.logger.info(`AI response queued ${callId} chars=${text.length}`);
-      const result = await this.manager.speak(callId, text, {
-        listenAfterPlayback: true,
+      const marker = /\[END_CALL\]/i.test(text);
+      const farewell =
+        /(拜拜|拜啦|掰掰|白白|再见|\bbye\b|goodbye|see\s*you|先这样|没事了|挂了|挂啦|挂了吧|mua)/i;
+      const endCall =
+        this.config.streaming.hybridMode &&
+        (marker || (farewell.test(userMessage) && farewell.test(text)));
+      const result = await this.manager.speak(callId, text.replace(/\[END_CALL\]/gi, "").trim(), {
+        ...(endCall ? { endCall: true } : {}),
+        listenAfterPlayback: !endCall,
         isCurrent: response.isCurrent,
       });
       delivered ||= result.success;
@@ -899,7 +870,7 @@ export class VoiceCallWebhookServer {
         agentRuntime: this.agentRuntime,
         callId,
         sessionKey: call.sessionKey,
-        from: call.from,
+        from: call.direction === "inbound" ? call.from : call.to,
         senderIsOwner: call.direction === "inbound" ? false : undefined,
         agentId: resolveCallAgentId(call),
         transcript: call.transcript,

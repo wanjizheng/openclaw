@@ -7,18 +7,21 @@ import {
   readDeferredPluginMigrationsAsync,
   withDeferredPluginConfigCompletion,
 } from "../../../infra/deferred-plugin-migrations.js";
+import { normalizePluginId } from "../../../plugins/config-state.js";
 import { withPluginMetadataSnapshotScope } from "../../../plugins/current-plugin-metadata-snapshot.js";
 import { resolvePluginDoctorContractArtifact } from "../../../plugins/doctor-contract-artifact.js";
 import { preparePluginDoctorContractModules } from "../../../plugins/doctor-contract-preparation.js";
 import {
   applyPluginDoctorCompatibilityMigrations,
   collectDoctorConfigRepairPluginIds,
+  declaresPluginDoctorContractSurface,
   listPluginDoctorLegacyConfigRules,
   listPluginDoctorStateMigrationEntries,
   withDeferredPluginDoctorMigrations,
 } from "../../../plugins/doctor-contract-registry.js";
 import { resolvePluginManifestInstallOwner } from "../../../plugins/manifest-install-owner.js";
 import { createPluginCache, withPluginCache } from "../../../plugins/plugin-cache.js";
+import { resolvePluginConfigEnablement } from "../../../plugins/plugin-config-enablement.js";
 import {
   prepareDoctorConfigReferenceSource,
   restoreDoctorConfigEnvRefs,
@@ -188,14 +191,44 @@ export async function preparePluginUpdateConfigMigration(params: {
             onInspectedStatelessPlugin: (id) => stateless.add(id),
           });
           const known = new Map(metadata.plugins.map((plugin) => [plugin.id, plugin]));
-          const uninspected = selectedPending.filter(
-            (entry) =>
-              active.has(entry.pluginId) &&
-              (entry.configPaths?.length ||
+          const uninspected = selectedPending.filter((entry) => {
+            const plugin = known.get(entry.pluginId);
+            if (
+              !active.has(entry.pluginId) ||
+              inspected.has(entry.pluginId) ||
+              !(
+                entry.configPaths?.length ||
                 entry.validationExcludedPaths?.length ||
-                (!known.get(entry.pluginId)?.doctorContract && entry.requiresDoctorInspection)) &&
-              !inspected.has(entry.pluginId),
-          );
+                (!plugin?.doctorContract && entry.requiresDoctorInspection)
+              )
+            ) {
+              return false;
+            }
+            // A state-only Doctor contract is deliberately not loaded as a config
+            // repair. Accept only inputs the selected package schema validates.
+            if (
+              !plugin?.configSchema ||
+              !declaresPluginDoctorContractSurface(plugin.doctorContract, "stateMigrations") ||
+              declaresPluginDoctorContractSurface(plugin.doctorContract, "configRepair")
+            ) {
+              return true;
+            }
+            const pluginConfigPath = ["plugins", "entries", normalizePluginId(plugin.id), "config"];
+            const retainedPaths = [
+              ...(entry.configPaths ?? []),
+              ...(entry.validationExcludedPaths ?? []),
+            ];
+            return (
+              retainedPaths.some(
+                (path) => !pluginConfigPath.every((part, index) => path[index] === part),
+              ) ||
+              resolvePluginConfigEnablement({
+                config: activationConfig,
+                pluginId: plugin.id,
+                manifest: plugin,
+              }).mode !== "ready"
+            );
+          });
           if (uninspected.length > 0) {
             throw new Error(
               `Plugin config repair could not be inspected: ${uninspected.map((entry) => entry.pluginId).join(", ")}. Repair the plugin's Doctor artifact, then retry the update.`,

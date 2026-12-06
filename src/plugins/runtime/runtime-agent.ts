@@ -59,6 +59,9 @@ import type { PluginRuntime } from "./types.js";
 type RuntimeSession = PluginRuntime["agent"]["session"];
 type RuntimeSessionStoreReadParams = Parameters<RuntimeSession["getSessionEntry"]>[0];
 
+const loadAssistantIdentity = createLazyRuntimeModule(
+  () => import("../../gateway/assistant-identity.js"),
+);
 const loadEmbeddedAgentRuntime = createLazyRuntimeModule(
   () => import("./runtime-embedded-agent.runtime.js"),
 );
@@ -236,6 +239,10 @@ export function createRuntimeAgent(
     resolveAgentDir,
     resolveAgentWorkspaceDir,
     resolveAgentIdentity,
+    resolveAgentDisplayIdentity: createLazyRuntimeMethod(
+      loadAssistantIdentity,
+      (runtime) => runtime.resolveAssistantIdentity,
+    ),
     resolveSessionCatalogCreateTarget: resolveAgentCatalogCreateTarget,
     resolveThinkingDefault,
     normalizeThinkingLevel: normalizeThinkLevel,

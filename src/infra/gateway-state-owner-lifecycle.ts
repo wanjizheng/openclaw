@@ -1,6 +1,7 @@
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import type { LockPayload } from "./gateway-lock-payload.js";
+import * as ownerDiagnostics from "./gateway-state-owner-diagnostics.js";
 import type { StateOwnerDirectoryIdentity } from "./gateway-state-owner-directory.js";
 import type { startGatewayStateOwnerHeartbeat } from "./gateway-state-owner-heartbeat.js";
 
@@ -47,7 +48,7 @@ export function createGatewayStateProjection(lock: StateOwnerFile): GatewayState
   return reference();
 }
 
-export type ProcessOwner = {
+export type ProcessOwner = ownerDiagnostics.DiagnosticOwner & {
   key: string;
   path: string;
   kind: "process" | "schema";
@@ -58,8 +59,6 @@ export type ProcessOwner = {
   heartbeat?: ReturnType<typeof startGatewayStateOwnerHeartbeat>;
   lost: AbortController;
   projectionDirectories: StateOwnerDirectoryIdentity[];
-  // Retained leases keep custody after this stops new admission.
-  accepting: boolean;
   /** Runs once physical custody ends, after the last retained lease. */
   onReleased?: () => void;
 };
@@ -114,6 +113,7 @@ export function loseOwner(owner: ProcessOwner, error: Error) {
   if (owner.lost.signal.aborted) {
     return;
   }
+  ownerDiagnostics.capture(owner, error);
   owner.accepting = false;
   readOwnerPaths.clear();
   void owner.heartbeat?.stop();

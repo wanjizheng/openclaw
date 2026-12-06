@@ -7,6 +7,7 @@ import {
   resolveVoiceCallSessionKey,
   type CallMode,
 } from "../config.js";
+import { generateHybridAudioUrl } from "../hybrid/audio-pipeline.js";
 import { resolvePreferredTtsVoice } from "../tts-provider-voice.js";
 import {
   type EndReason,
@@ -24,7 +25,11 @@ import { addTranscriptEntry, copyCallRecord, transitionState } from "./state.js"
 import { persistCallRecord } from "./store.js";
 import { resolveVoiceCallSecondsTimerDelayMs } from "./timer-delays.js";
 import { clearTranscriptWaiter, startMaxDurationTimer, waitForFinalTranscript } from "./timers.js";
-import { generateDtmfRedirectTwiml, generateNotifyTwiml } from "./twiml.js";
+import {
+  generateDtmfRedirectTwiml,
+  generateHybridNotifyTwiml,
+  generateNotifyTwiml,
+} from "./twiml.js";
 
 type EndCallContext = Pick<
   CallManagerContext,
@@ -36,9 +41,12 @@ type EndCallContext = Pick<
   | "transcriptWaiters"
   | "maxDurationTimers"
   | "notifyHangupTimers"
+  | "onCallEnded"
   | "endCallOperations"
   | "mutationQueue"
   | "beforeCallEnd"
+  | "beforeCallFinalized"
+  | "onCallUpdated"
 >;
 
 type ConnectedCallContext = Pick<CallManagerContext, "activeCalls" | "provider">;
@@ -160,6 +168,27 @@ export async function initiateCall(
 
   ctx.pendingCallAdmissions.add(callId);
   try {
+    if (mode !== "notify" && initialMessage && ctx.config.streaming.hybridMode) {
+      try {
+        const audioUrl = await generateHybridAudioUrl({
+          text: initialMessage,
+          voiceConfig: ctx.config,
+          coreConfig: { tts: ctx.config.tts },
+          callId,
+          isCurrent: () => ctx.pendingCallAdmissions.has(callId) && !ctx.isStopping(),
+        });
+        if (audioUrl) {
+          callRecord.metadata!.initialMessageAudioUrl = audioUrl;
+        }
+      } catch (error) {
+        console.warn(
+          `[voice-call][hybrid] Initial audio preparation failed; retrying on answer: ${formatErrorMessage(error)}`,
+        );
+      }
+    }
+    if (ctx.isStopping()) {
+      throw new Error("Voice Call manager is stopping");
+    }
     await ctx.mutationQueue.enqueue("state", async () => {
       await persistCallRecord(ctx.storePath, callRecord, ctx.stateRuntime);
       ctx.activeCalls.set(callId, callRecord);
@@ -179,7 +208,9 @@ export async function initiateCall(
       inlineTwiml = '<Response><Pause length="60"/></Response>';
     } else if (mode === "notify" && initialMessage) {
       const pollyVoice = mapVoiceToPolly(resolvePreferredTtsVoice(ctx.config));
-      inlineTwiml = generateNotifyTwiml(initialMessage, pollyVoice);
+      inlineTwiml = ctx.config.streaming.hybridMode
+        ? generateHybridNotifyTwiml(initialMessage, pollyVoice)
+        : generateNotifyTwiml(initialMessage, pollyVoice);
       console.log(`[voice-call] Using inline TwiML for notify mode (voice: ${pollyVoice})`);
     } else if (dtmfSequence) {
       preConnectTwiml = generateDtmfRedirectTwiml(dtmfSequence, ctx.webhookUrl);
@@ -246,6 +277,8 @@ export async function initiateCall(
 }
 
 export type SpeakOptions = {
+  endCall?: boolean;
+  preGeneratedAudioUrl?: string;
   listenAfterPlayback?: boolean;
   turnToken?: string;
   isCurrent?: () => boolean;
@@ -300,10 +333,33 @@ export async function speak(
     }
 
     const numberRouteKey = resolveVoiceCallNumberRouteKeyForCall(call);
-    const voice = resolvePreferredTtsVoice(
-      resolveVoiceCallEffectiveConfig(ctx.config, numberRouteKey).config,
-    );
+    const effectiveConfig = resolveVoiceCallEffectiveConfig(ctx.config, numberRouteKey).config;
+    const voice = resolvePreferredTtsVoice(effectiveConfig);
+    let audioUrl = options?.preGeneratedAudioUrl;
+    if (!audioUrl && effectiveConfig.streaming.hybridMode) {
+      audioUrl = await generateHybridAudioUrl({
+        text,
+        voiceConfig: effectiveConfig,
+        coreConfig: { tts: effectiveConfig.tts },
+        callId,
+        isCurrent: () =>
+          !ctx.isStopping() &&
+          isCurrentCall(ctx, call) &&
+          (!options?.isCurrent || options.isCurrent()),
+      });
+    }
+    // Synthesis awaits external work; revalidate call and turn authority at playback.
+    if (
+      ctx.isStopping() ||
+      !isCurrentCall(ctx, call) ||
+      (options?.isCurrent && !options.isCurrent())
+    ) {
+      throw new Error("Call or automatic reply superseded");
+    }
     await provider.playTts({
+      audioUrl,
+      endCall: options?.endCall,
+      isCurrent: options?.isCurrent,
       callId,
       providerCallId: call.providerCallId ?? providerCallId,
       text,
@@ -410,6 +466,10 @@ export async function speakInitialMessage(
     console.log(`[voice-call] Speaking initial message for call ${call.callId} (mode: ${mode})`);
     const result = await speak(ctx, call.callId, initialMessage, {
       listenAfterPlayback: mode === "conversation" && ctx.provider?.name === "twilio",
+      preGeneratedAudioUrl:
+        typeof call.metadata?.initialMessageAudioUrl === "string"
+          ? call.metadata.initialMessageAudioUrl
+          : undefined,
     });
     if (!result.success) {
       console.warn(`[voice-call] Failed to speak initial message: ${result.error}`);
@@ -421,6 +481,7 @@ export async function speakInitialMessage(
       !(await updateCall(ctx, call, (next) => {
         if (next.metadata?.initialMessage === initialMessage) {
           delete next.metadata.initialMessage;
+          delete next.metadata.initialMessageAudioUrl;
         }
       })) ||
       !isCurrentCall(ctx, call)

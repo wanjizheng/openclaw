@@ -672,6 +672,22 @@ ${snapshot.raw}`;
     },
   );
 
+  it("rejects changed last-good bytes before validating or replacing the active config", async () => {
+    const { deps, configPath, brokenRaw, input } = await lastGoodCase();
+    await fsp.writeFile(
+      resolveLastKnownGoodConfigPath(configPath),
+      '{"gateway":{"mode":"local","port":19999}}',
+      "utf8",
+    );
+    const prepareCandidate = vi.fn(approveRecoveryCandidate);
+    expect(await recoverConfigFromLastKnownGoodCore({ ...input, deps, prepareCandidate })).toBe(
+      false,
+    );
+    expect(prepareCandidate).not.toHaveBeenCalled();
+    await expectRaw(configPath, brokenRaw);
+    await expect(listClobberFiles(configPath)).resolves.toHaveLength(0);
+  });
+
   it.each(["config", "last-good"] as const)(
     "refuses last-good source changes during archival: %s",
     async (source) => {

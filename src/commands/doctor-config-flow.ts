@@ -36,6 +36,7 @@ import {
   applyRetiredConfigStep,
   collectAdditionalPluginIssueLines,
   prepareDoctorConfigReferenceSource,
+  doctorWriteAuthority,
 } from "./doctor/shared/config-flow-steps.js";
 import {
   prepareDoctorConfigMigrationResult,
@@ -580,7 +581,7 @@ export async function loadAndMaybeMigrateDoctorConfig(params: {
 
   // Retain normalized source facts before retirement removes heartbeat settings.
   const preRetiredConfigState = state;
-  state = await applyRetiredConfigStep({
+  const retired = await applyRetiredConfigStep({
     state,
     shouldRepair,
     doctorFixCommand,
@@ -588,6 +589,7 @@ export async function loadAndMaybeMigrateDoctorConfig(params: {
     emitChanges: changesPanelSink.emit,
     preflight,
   });
+  state = retired.state;
 
   const finalized = await finalizeDoctorConfigFlow({
     ...state,
@@ -691,6 +693,7 @@ export async function loadAndMaybeMigrateDoctorConfig(params: {
     ...(referenceSource ? { referenceSource } : {}),
     path: snapshot.path ?? CONFIG_PATH,
     shouldWriteConfig,
+    ...doctorWriteAuthority(shouldWriteConfig, legacyStep.removedPaths, retired.removedPaths),
     ...(configRepairWarnings.length || configAdvisories.length
       ? { warnings: [...new Set([...configRepairWarnings, ...configAdvisories])] }
       : {}),

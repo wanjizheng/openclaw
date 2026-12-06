@@ -52,6 +52,14 @@ function markRestoredCallSkipped(
   call.state = endReason;
 }
 
+export function resolveVoiceCallStoreBase(config: VoiceCallConfig, storePath?: string): string {
+  const rawOverride = storePath?.trim() || config.store?.trim();
+  if (rawOverride) {
+    return resolveUserPath(rawOverride);
+  }
+  return resolveDefaultVoiceCallStoreDir();
+}
+
 export class CallManager {
   private activeCalls = new Map<CallId, CallRecord>();
   private providerCallIdMap = new Map<string, CallId>();
@@ -72,6 +80,16 @@ export class CallManager {
   private readonly notifyHangupTimers = new Map<CallId, NodeJS.Timeout>();
   private initialization: Promise<void> | null = null;
   private closing = false;
+  private onCallEnded?: (call: CallRecord) => void | Promise<void>;
+  private beforeCallFinalized?: (call: CallRecord) => Promise<void>;
+
+  setOnCallEnded(handler: (call: CallRecord) => void | Promise<void>): void {
+    this.onCallEnded = handler;
+  }
+
+  setBeforeCallFinalized(handler: (call: CallRecord) => Promise<void>): void {
+    this.beforeCallFinalized = handler;
+  }
   private stopPromise: Promise<void> | null = null;
 
   private trackCallWork = (work: Promise<unknown>): void => {
@@ -212,9 +230,9 @@ export class CallManager {
     storePath?: string,
     private readonly coreSession?: VoiceCallCoreSessionConfig,
     private readonly stateRuntime?: VoiceCallStateRuntime["state"],
+    private readonly resolveAgentWorkspaceDir?: CallManagerContext["resolveAgentWorkspaceDir"],
   ) {
-    const rawOverride = storePath?.trim() || config.store?.trim();
-    this.storePath = rawOverride ? resolveUserPath(rawOverride) : resolveDefaultVoiceCallStoreDir();
+    this.storePath = resolveVoiceCallStoreBase(config, storePath);
   }
 
   initialize(provider: VoiceCallProvider, webhookUrl: string): Promise<void> {
@@ -324,6 +342,21 @@ export class CallManager {
     }
   }
 
+  private async finalizeRestoredCall(
+    call: CallRecord,
+    reason: "completed" | "timeout" | "hangup-bot",
+  ): Promise<void> {
+    const next = copyCallRecord(call);
+    markRestoredCallSkipped(next, reason);
+    await this.beforeCallFinalized?.(copyCallRecord(next));
+    await persistCallRecord(this.storePath, next, this.stateRuntime);
+    Object.assign(call, next);
+    if (!this.closing) {
+      this.publishCallUpdate(call);
+    }
+    await this.onCallEnded?.(copyCallRecord(call));
+  }
+
   /**
    * Verify persisted calls with the provider before restoring.
    * Calls without providerCallId, older than maxDurationSeconds or no longer
@@ -364,6 +397,7 @@ export class CallManager {
         }
         if (!call.providerCallId) {
           skippedNoProviderCallId += 1;
+          await this.finalizeRestoredCall(call, "completed");
           continue;
         }
 
@@ -386,11 +420,7 @@ export class CallManager {
           } else {
             skippedNotAdmitted += 1;
           }
-          markRestoredCallSkipped(call, reason);
-          await persistCallRecord(this.storePath, call, this.stateRuntime);
-          if (!this.closing) {
-            this.publishCallUpdate(call);
-          }
+          await this.finalizeRestoredCall(call, reason);
           if (this.closing) {
             break;
           }
@@ -414,11 +444,7 @@ export class CallManager {
             if (result.isTerminal) {
               const status = normalizeOptionalString(result.status) ?? "terminal";
               skippedTerminalStatuses.set(status, (skippedTerminalStatuses.get(status) ?? 0) + 1);
-              markRestoredCallSkipped(call, "completed");
-              await persistCallRecord(this.storePath, call, this.stateRuntime);
-              if (!this.closing) {
-                this.publishCallUpdate(call);
-              }
+              await this.finalizeRestoredCall(call, "completed");
             } else if (result.isUnknown) {
               keptUnknownProviderStatus += 1;
               verified.set(callId, call);
@@ -521,6 +547,7 @@ export class CallManager {
       provider: this.provider,
       config: this.config,
       coreSession: this.coreSession,
+      resolveAgentWorkspaceDir: this.resolveAgentWorkspaceDir,
       storePath: this.storePath,
       stateRuntime: this.stateRuntime,
       webhookUrl: this.webhookUrl,
@@ -533,6 +560,9 @@ export class CallManager {
       beforeCallEnd: this.beforeCallEnd,
       playRealtimeVoicemail: this.playRealtimeVoicemail,
       beforeCarrierPlayback: this.beforeCarrierPlayback,
+      beforeCallFinalized: (call) => this.beforeCallFinalized?.(call) ?? Promise.resolve(),
+      // Cleanup admission settles during shutdown; reports have separate generation checks.
+      onCallEnded: (call) => this.onCallEnded?.(call),
       onCallerSpeech: (call) => this.invalidateAutoResponse(call),
       onCallAnswered: (call) => this.maybeSpeakInitialMessageOnAnswered(call),
       streamSessionIssuer: this.streamSessionIssuer,

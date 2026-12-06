@@ -19,6 +19,7 @@ import { startGatewayStateOwnerHeartbeat } from "./gateway-state-owner-heartbeat
 import type { GatewayStateOwnerHeartbeatData } from "./gateway-state-owner-heartbeat.runtime.js";
 import {
   acquireStateDatabaseSchemaLease,
+  assertStateDatabaseAccessAllowed,
   captureGatewayStateOwner,
 } from "./gateway-state-owner.js";
 import { withRuntimeWorkerGeneration } from "./runtime-worker-generation.js";
@@ -65,12 +66,13 @@ function lockFixture(prefix: string, projection = false) {
 function observeHeartbeatWorkers(
   fault?: "EIO" | "clock origin" | SharedArrayBuffer,
   legacy = false,
+  workerModule = workerCpu,
 ) {
   const workers: Worker[] = [];
   const ready: Promise<unknown>[] = [];
   const beats: BigInt64Array<SharedArrayBuffer>[] = [];
-  const createWorker = workerCpu.createCpuTrackedWorker;
-  vi.spyOn(workerCpu, "createCpuTrackedWorker").mockImplementation((url, options) => {
+  const createWorker = workerModule.createCpuTrackedWorker;
+  vi.spyOn(workerModule, "createCpuTrackedWorker").mockImplementation((url, options) => {
     const data: unknown = options?.workerData;
     if (!isRecord(data) || !(data.lastBeat instanceof SharedArrayBuffer)) {
       throw new Error("Expected shared heartbeat observation");
@@ -133,6 +135,40 @@ it.each([false, true])("keeps custody across worker clock origins (legacy=%s)", 
   } finally {
     await gateway.release();
     await Promise.all(workers.map((worker) => worker.terminate()));
+  }
+});
+
+it("keeps native custody across repeated fake Date module lifecycles", async () => {
+  const realEpoch = Date.now();
+  for (const importedAt of [realEpoch - 10_000, realEpoch - 86_400_000, realEpoch + 86_400_000]) {
+    vi.resetModules();
+    vi.useFakeTimers({ toFake: ["Date"], now: importedAt });
+    // Load in a business clock, then retire that Date before native custody begins.
+    const ownerModule = await import("./gateway-state-owner.js");
+    const workerModule = await import("./worker-cpu.js");
+    vi.useRealTimers();
+    const { workers, ready } = observeHeartbeatWorkers(undefined, false, workerModule);
+    const root = tempDirs.make("openclaw-owner-retired-fake-date-");
+    const databasePath = path.join(root, "state", "openclaw.sqlite");
+    const owner = ownerModule.acquireGatewayStateOwner({ databasePath });
+    try {
+      await Promise.all(ready);
+      expect(() =>
+        owner.run(() => ownerModule.assertStateDatabaseAccessAllowed(databasePath)),
+      ).not.toThrow();
+      expect(() => owner.assertCurrent()).not.toThrow();
+      // A later, unrelated business clock must not enter the worker's epoch domain either.
+      vi.useFakeTimers({ toFake: ["Date"], now: importedAt - 86_400_000 });
+      expect(() =>
+        owner.run(() => ownerModule.assertStateDatabaseAccessAllowed(databasePath)),
+      ).not.toThrow();
+      expect(() => owner.assertCurrent()).not.toThrow();
+    } finally {
+      vi.useRealTimers();
+      await owner.release();
+      await Promise.all(workers.map((worker) => worker.terminate()));
+      vi.restoreAllMocks();
+    }
   }
 });
 
@@ -553,6 +589,16 @@ it("fences state admission with a visible reason when renewal still fails after 
     expect(() => gateway.assertCurrent()).toThrow("renewal is overdue");
     await vi.waitFor(() => expect(owner.signal.aborted).toBe(true), { timeout: 3_000 });
     const reason = "synthetic EIO";
+    expect(() => assertStateDatabaseAccessAllowed(databasePath)).toThrow(
+      expect.objectContaining({
+        cause: expect.objectContaining({
+          name: "GatewayStateOwnerDiagnosticError",
+          code: "GATEWAY_STATE_OWNER_UNVERIFIED",
+          cause: owner.signal.reason,
+          message: expect.stringContaining('"clockSource":"isolated-realm-Date.now"'),
+        }),
+      }),
+    );
     expect(() => owner.assertCurrent()).toThrow(reason);
     expect(() => acquireStateDatabaseSchemaLease(databasePath)).toThrow(
       expect.objectContaining({

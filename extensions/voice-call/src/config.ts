@@ -24,6 +24,7 @@ import {
 } from "./errand-config.js";
 import { TWILIO_REGIONS } from "./providers/twilio-region.js";
 import { DEFAULT_VOICE_CALL_REALTIME_INSTRUCTIONS } from "./realtime-defaults.js";
+import { PostCallReportConfigSchema } from "./report-config.js";
 import { isTailscalePortAllowed, VoiceCallTailscaleConfigSchema } from "./tailscale-config.js";
 
 const E164Schema = z
@@ -248,6 +249,8 @@ const VoiceCallStreamingConfigSchema = z
     /** Provider id from registered realtime transcription providers. */
     provider: z.string().min(1).optional(),
     streamPath: z.string().min(1).default("/voice/stream"),
+    hybridMode: z.boolean().default(false),
+    crPath: z.string().min(1).default("/voice/cr"),
     /** Provider-owned raw config blobs keyed by provider id. */
     providers: VoiceCallProvidersConfigSchema,
     /**
@@ -339,6 +342,9 @@ const VoiceCallConfigSchema = z
     /** Skip webhook signature verification (development only, NOT for production) */
     skipSignatureVerification: z.boolean().default(false),
 
+    /** Optional Discord delivery for the local Markdown report. */
+    postCallReport: PostCallReportConfigSchema.optional(),
+
     /** TTS override (deep-merges with core tts) */
     tts: TtsConfigSchema,
 
@@ -406,6 +412,14 @@ export function resolveVoiceCallStreamExposurePaths(
   }
   if (config.streaming.enabled) {
     const localPath = normalizeWebhookPath(config.streaming.streamPath);
+    if (
+      !exposurePaths.some((path) => path.localPath === localPath && path.publicPath === localPath)
+    ) {
+      exposurePaths.push({ localPath, publicPath: localPath });
+    }
+  }
+  if (config.streaming.hybridMode) {
+    const localPath = normalizeWebhookPath(config.streaming.crPath);
     if (
       !exposurePaths.some((path) => path.localPath === localPath && path.publicPath === localPath)
     ) {
@@ -697,6 +711,22 @@ export function validateProviderConfig(config: VoiceCallConfig) {
     errors.push(
       'plugins.entries.voice-call.config.provider must be "twilio", "telnyx", or "mock" when realtime.enabled is true',
     );
+  }
+
+  if (
+    config.streaming.hybridMode &&
+    (!config.streaming.enabled || config.provider !== "twilio" || config.realtime.enabled)
+  ) {
+    errors.push(
+      "Hybrid mode requires the Twilio provider with streaming.enabled=true and realtime.enabled=false",
+    );
+  }
+  if (
+    config.streaming.hybridMode &&
+    normalizeWebhookPath(config.streaming.crPath) ===
+      normalizeWebhookPath(config.streaming.streamPath)
+  ) {
+    errors.push("Hybrid ConversationRelay and media stream paths must be different");
   }
 
   return { valid: errors.length === 0, errors };

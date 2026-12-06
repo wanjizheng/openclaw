@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { runInNewContext } from "node:vm";
 import { MessageChannel } from "node:worker_threads";
 import { coerceErrorMessage, toErrorObject } from "@openclaw/normalization-core/error-coercion";
 import { requestCliParentTermination } from "../../cli-parent-lifetime.mjs";
@@ -8,6 +9,7 @@ import { runInDetachedAsyncContext } from "../shared/detached-async-context.js";
 import { settlesWithin } from "../shared/settle-within.js";
 import { hasErrnoCode } from "./errno.js";
 import { GATEWAY_OWNER_HEARTBEAT_MS } from "./gateway-lock-payload.js";
+import { observeGatewayStateOwnerLocks } from "./gateway-state-owner-diagnostics.js";
 import {
   type GatewayStateOwnerHeartbeatData,
   type GatewayStateOwnerVerification,
@@ -20,7 +22,22 @@ import { resolveRuntimeWorkerThreadExecArgv } from "./runtime-worker-url.js";
 import { createCpuTrackedWorker } from "./worker-cpu.js";
 import { recordWorkerMessage } from "./worker-message-metrics.js";
 
-const now = Date.now.bind(Date);
+// Native workers and lock mtimes use wall epoch. A separate realm keeps this
+// clock independent of business Date replacements, even when imported inside one.
+// The expression is constant and receives no application objects or code.
+const nativeDateNow: unknown = runInNewContext("Date.now");
+const ambientDateIsFakeAtImport = "isFake" in Date && Date.isFake === true;
+const ambientDateNameAtImport = Date.name;
+function now(): number {
+  if (typeof nativeDateNow !== "function") {
+    throw new Error("Native custody epoch clock is unavailable");
+  }
+  const epoch: unknown = Reflect.apply(nativeDateNow, undefined, []);
+  if (typeof epoch !== "number" || !Number.isFinite(epoch)) {
+    throw new Error("Native custody epoch clock returned an invalid timestamp");
+  }
+  return epoch;
+}
 
 type StateOwnerLock = { lockPath: string; verifyStillHeld(): boolean };
 type HeartbeatEvent =
@@ -90,12 +107,14 @@ export function startGatewayStateOwnerHeartbeat(
       pending.clear();
       port1.unref();
     };
+    let failure: string | undefined;
     // The worker publishes physical loss; parent assertions only inspect its deadline.
     port1.on("message", (message: HeartbeatEvent) => {
       recordWorkerMessage("lifecycle", "from_worker");
       if (message === "parent-lost") {
         requestCliParentTermination();
       } else if (message && typeof message === "object" && message.type === "lost") {
+        failure = message.error;
         onLost(new Error(`${message.error}; restart the Gateway.`), message.lockPath);
       } else if (message && typeof message === "object" && message.type === "verified") {
         const request = pending.get(message.id);
@@ -112,7 +131,8 @@ export function startGatewayStateOwnerHeartbeat(
     });
     port1.unref();
     worker.on("error", (err) => {
-      const error = new Error(`${coerceErrorMessage(err)}; restart Gateway.`);
+      failure = coerceErrorMessage(err);
+      const error = new Error(`${failure}; restart Gateway.`);
       rejectPending(error);
       onLost(error);
     });
@@ -208,9 +228,10 @@ export function startGatewayStateOwnerHeartbeat(
           (error: unknown) => {
             renewal = undefined;
             if (!termination) {
+              failure = coerceErrorMessage(error);
               onLost(
                 new Error(
-                  `Gateway state ownership is no longer current at ${rootPath}: ${coerceErrorMessage(error)}; restart the Gateway.`,
+                  `Gateway state ownership is no longer current at ${rootPath}: ${failure}; restart the Gateway.`,
                 ),
               );
             }
@@ -258,6 +279,29 @@ export function startGatewayStateOwnerHeartbeat(
         paths.add(lock.lockPath);
       },
       inspect,
+      diagnostic() {
+        const lastRenewal = Atomics.load(lastBeat, 0);
+        const sampledAt = now();
+        const age = sampledAt - Number(lastRenewal);
+        return {
+          observation: {
+            clock: "epoch",
+            clockSource: "isolated-realm-Date.now",
+            ambientDateIsFakeAtImport,
+            ambientDateNameAtImport,
+            globalNow: Date.now(),
+            now: sampledAt,
+            performanceNow: performance.now(),
+            lastBeat: String(lastRenewal),
+            ageMs: age,
+            remainingMs: age < 0 ? 0 : 60_000 - age,
+            workerThreadId: worker.threadId,
+            failure: failure ?? null,
+          },
+          locks: observeGatewayStateOwnerLocks(locks),
+          lockCount: Object.keys(locks).length,
+        };
+      },
       assertActive,
       verify(lockPaths: string[]): Promise<boolean> {
         assertActive();

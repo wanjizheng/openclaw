@@ -1,10 +1,20 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { expectDefined } from "openclaw/plugin-sdk/expect-runtime";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawPluginApi } from "../api.js";
 import { normalizeVoiceCallConfig } from "./config.js";
+import type { ParsedContact } from "./contact-file.js";
 import { generateVoiceResponse } from "./response-generator.js";
+
+const contacts = vi.hoisted(() => ({
+  load: vi.fn(async (_options?: unknown) => [] as ParsedContact[]),
+}));
+vi.mock("./contact-file.js", () => ({
+  loadContactsFileAsync: contacts.load,
+  findContactByPhone: (_phone: string, entries: ParsedContact[]) => entries[0],
+}));
+beforeEach(() => contacts.load.mockReset().mockResolvedValue([]));
 
 type AgentRuntime = OpenClawPluginApi["runtime"]["agent"];
 type TestSessionEntry = NonNullable<
@@ -72,6 +82,7 @@ function createAgentRuntime(
     resolveAgentDir: (_cfg: OpenClawConfig, agentId: string) => `/tmp/openclaw/agents/${agentId}`,
     resolveAgentWorkspaceDir: (_cfg: OpenClawConfig, agentId: string) =>
       `/tmp/openclaw/workspace/${agentId}`,
+    resolveAgentDisplayIdentity: async () => ({ name: "Canonical Workspace Assistant" }),
     resolveAgentIdentity: (_cfg: OpenClawConfig, agentId: string) => ({
       name: `${agentId} tester`,
     }),
@@ -608,4 +619,32 @@ describe("generateVoiceResponse", () => {
       expect(args.sessionKey).toBe("agent:voice:voice:15550001111");
     }
   });
+});
+
+it("uses contact context from the recorded owner's workspace and canonical display name", async () => {
+  const workspaceDir = "/tmp/openclaw/workspace/voice";
+  contacts.load.mockImplementation(async (options) =>
+    (options as { workspaceDir?: string } | undefined)?.workspaceDir === workspaceDir
+      ? [{ name: "演示联系人", phone: "+15550001111", info: "有效工作区背景" }]
+      : [],
+  );
+  const { runtime, runEmbeddedAgent } = createAgentRuntime([
+    { text: '<think>private reasoning</think>{"spoken":"Voice agent."}' },
+  ]);
+  const result = await generateVoiceResponse({
+    voiceConfig: voiceConfig({ agentId: "main" }),
+    coreConfig: coreConfigWithDefaultModel,
+    agentRuntime: runtime,
+    callId: "call-123",
+    agentId: "voice",
+    from: "+15550001111",
+    transcript: [],
+    userMessage: "hello there",
+  });
+  expect(result.text).toBe("Voice agent.");
+  const args = requireEmbeddedAgentArgs(runEmbeddedAgent);
+  expect(args.extraSystemPrompt).toMatch(/Known caller: 演示联系人[\s\S]*有效工作区背景/);
+  expect(args.extraSystemPrompt).toContain("You are Canonical Workspace Assistant,");
+  expect(args.agentId).toBe("voice");
+  expect(args.workspaceDir).toBe(workspaceDir);
 });

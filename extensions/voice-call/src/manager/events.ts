@@ -9,6 +9,11 @@ import {
   resolveCallVoicemailMessage,
 } from "../call-brief.js";
 import { resolveVoiceCallEffectiveConfig, resolveVoiceCallSessionKey } from "../config.js";
+import {
+  loadContactsFileAsync,
+  resolveInboundGreeting,
+  type ParsedContact,
+} from "../contact-file.js";
 import { TerminalStates, type CallRecord, type EndReason, type NormalizedEvent } from "../types.js";
 import {
   buildCallbackMetadata,
@@ -309,6 +314,24 @@ async function processEventInQueue(
       event.direction === "inbound" ? to : undefined,
     );
     const agentId = normalizeAgentId(callback?.agentId ?? effectiveConfig.agentId);
+    let initialMessage: string | undefined;
+    if (event.direction === "inbound" && !callback) {
+      let contacts: ParsedContact[] = [];
+      if (ctx.resolveAgentWorkspaceDir) {
+        try {
+          contacts = await loadContactsFileAsync({
+            workspaceDir: ctx.resolveAgentWorkspaceDir(agentId),
+          });
+        } catch {
+          log.warn("Inbound contact greeting unavailable; using configured default greeting");
+        }
+      }
+      initialMessage = resolveInboundGreeting(
+        from,
+        effectiveConfig.inboundGreeting || undefined,
+        contacts,
+      ).greeting;
+    }
     call = {
       callId,
       providerCallId,
@@ -328,10 +351,7 @@ async function processEventInQueue(
       transcript: [],
       processedEventIds: [],
       metadata: {
-        initialMessage:
-          event.direction === "inbound"
-            ? effectiveConfig.inboundGreeting || "Hello! How can I help you today?"
-            : undefined,
+        initialMessage,
         ...(numberRouteKey ? { numberRouteKey } : {}),
         ...(callback ? buildCallbackMetadata(callback, effectiveConfig) : {}),
       },

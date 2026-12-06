@@ -63,9 +63,10 @@ async function repairAfterAuthKeyCleanup(
   stripUnknownConfigKeysMock.mockReturnValueOnce({
     config,
     removed: [`auth.profiles.${profileId}.key`],
+    removedPaths: [["auth", "profiles", profileId, "key"]],
   });
   const changes: string[] = [];
-  const state = await applyRetiredConfigStep({
+  const { state } = await applyRetiredConfigStep({
     state: mutationState(candidate),
     shouldRepair: true,
     doctorFixCommand: "openclaw doctor --fix",
@@ -83,6 +84,27 @@ describe("doctor config flow steps", () => {
     }));
     stripUnknownConfigKeysMock.mockReset();
     noteMock.mockClear();
+  });
+
+  it("records only destructive legacy migration paths before sibling repairs", () => {
+    const source = {
+      session: { scope: "per-sender" as const, typingMode: "thinking" },
+      gateway: { mode: "local" as const, auth: { mode: "token" as const, token: "kept-token" } },
+    };
+    migrateLegacyConfigMock.mockReturnValueOnce({
+      config: { session: { scope: source.session.scope }, gateway: source.gateway },
+      changes: ["Removed legacy session.typingMode."],
+    });
+    const result = createLegacyStepResult({
+      parsed: source,
+      sourceConfig: source,
+      sourceConfigBeforeMigrations: source,
+      legacyIssues: [{ path: "session.typingMode", message: "legacy key" }],
+    });
+    expect(result.removedPaths).toEqual([["session", "typingMode"]]);
+    expect(result.state.candidate.session?.scope).toBe("per-sender");
+    expect(result.state.candidate.session).not.toHaveProperty("typingMode");
+    expect(result.removedPaths).not.toContainEqual(["gateway"]);
   });
 
   it("blocks grpc migration when include ownership is ambiguous and names every source", () => {
@@ -188,10 +210,14 @@ describe("doctor config flow steps", () => {
   });
 
   it("removes unknown keys and adds preview hint", async () => {
-    stripUnknownConfigKeysMock.mockReturnValueOnce({ config: {}, removed: ["bogus"] });
+    stripUnknownConfigKeysMock.mockReturnValueOnce({
+      config: {},
+      removed: ["bogus.key"],
+      removedPaths: [["bogus.key"]],
+    });
 
-    const candidate = { bogus: true } as unknown as OpenClawConfig;
-    const state = await applyRetiredConfigStep({
+    const candidate = { "bogus.key": true } as unknown as OpenClawConfig;
+    const { state, removedPaths } = await applyRetiredConfigStep({
       state: mutationState(candidate),
       shouldRepair: false,
       doctorFixCommand: "openclaw doctor --fix",
@@ -199,7 +225,8 @@ describe("doctor config flow steps", () => {
       emitChanges: vi.fn(),
     });
 
-    expect(noteMock).toHaveBeenCalledWith("- bogus", "Unknown config keys");
+    expect(noteMock).toHaveBeenCalledWith("- bogus.key", "Unknown config keys");
+    expect(removedPaths).toStrictEqual([["bogus.key"]]);
     expect(state.candidate).toStrictEqual({});
     expect(state.fixHints).toStrictEqual(['Run "openclaw doctor --fix" to remove these keys.']);
   });

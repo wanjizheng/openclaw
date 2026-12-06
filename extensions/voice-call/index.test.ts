@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { Command } from "commander";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { MAX_TIMER_TIMEOUT_MS } from "openclaw/plugin-sdk/number-runtime";
+import { resolvePluginServiceScheduler } from "openclaw/plugin-sdk/runtime";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { VoiceCallRuntime } from "./runtime-entry.js";
 import { normalizeVoiceCallConfig } from "./src/config.js";
@@ -18,6 +19,14 @@ vi.mock("openclaw/plugin-sdk/gateway-runtime", async (importOriginal) => ({
   ...(await importOriginal<typeof import("openclaw/plugin-sdk/gateway-runtime")>()),
   callGatewayFromCli: callGatewayFromCliMock,
 }));
+
+vi.mock("openclaw/plugin-sdk/runtime", async (importOriginal) => {
+  const original = await importOriginal<typeof import("openclaw/plugin-sdk/runtime")>();
+  return {
+    ...original,
+    resolvePluginServiceScheduler: vi.fn(original.resolvePluginServiceScheduler),
+  };
+});
 
 import {
   createVoiceCallLogger,
@@ -602,6 +611,54 @@ it.each([undefined, "http://127.0.0.1:3334/voice/webhook"])(
   },
 );
 
+it("keeps the standalone CLI hybrid runtime current until its scheduler closes", async () => {
+  const { scheduler } = createServiceContext();
+  vi.mocked(resolvePluginServiceScheduler).mockReturnValueOnce(scheduler);
+  const active = createDeferred();
+  const listenersBefore = new Set(process.listeners("SIGTERM"));
+  const exitCodeBefore = process.exitCode;
+  vi.mocked(runtimeStub.manager.initiateCall).mockImplementationOnce(async () => {
+    active.resolve();
+    return { callId: "standalone-call", success: true };
+  });
+
+  const output = runVoiceCallCli(
+    ["start", "--to", "+15550009999", "--message", "Hello"],
+    twilioConfig({
+      publicUrl: "https://voice.example.com/voice/webhook",
+      streaming: { enabled: true, hybridMode: true },
+    }),
+  );
+  const interrupt = () => {
+    for (const listener of process.listeners("SIGTERM")) {
+      if (!listenersBefore.has(listener)) {
+        listener("SIGTERM");
+      }
+    }
+  };
+
+  try {
+    await Promise.race([
+      active.promise,
+      output.then(() => {
+        throw new Error("Standalone CLI exited before initiating its call");
+      }),
+    ]);
+    const runtime = vi.mocked(createVoiceCallRuntime).mock.calls[0]?.[0];
+    expect(runtime?.config.streaming.hybridMode).toBe(true);
+    expect(runtime?.isCurrent?.()).toBe(true);
+    scheduler.beginClose();
+    expect(runtime?.isCurrent?.()).toBe(false);
+    interrupt();
+    expect(JSON.parse(await output)).toEqual({ callId: "standalone-call" });
+    expect(runtimeStub.stop).toHaveBeenCalledOnce();
+  } finally {
+    interrupt();
+    await Promise.allSettled([output, scheduler.stop()]);
+    process.exitCode = exitCodeBefore;
+  }
+});
+
 it("CLI status reads the gateway without starting telephony", async () => {
   callGatewayFromCliMock.mockResolvedValueOnce({
     found: true,
@@ -704,11 +761,15 @@ describe("runtime lifecycle", () => {
     await invoke(cold);
     expect(a.initiateCall).toHaveBeenCalledTimes(3);
     expect(readContext(0)).toBe("service-a");
+    const firstRuntime = createRuntime.mock.calls[0]?.[0];
+    expect(firstRuntime?.outboundRuntime).toBeDefined();
+    expect(firstRuntime?.isCurrent?.()).toBe(true);
     const stopped = aService.service.stop?.(serviceContext);
     await stopping.promise;
     expect(createRuntime).toHaveBeenCalledTimes(1);
     release.resolve();
     await stopped;
+    expect(firstRuntime?.isCurrent?.()).toBe(false);
     void start(bService, "service-b");
     await invoke(concrete);
     await invoke(cold);

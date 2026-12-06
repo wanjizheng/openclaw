@@ -117,6 +117,12 @@ export default definePluginEntry({
             stateRuntime: api.runtime.state,
             ttsRuntime: api.runtime.tts,
             deliveryRuntime: api.runtime,
+            outboundRuntime: api.runtime.channel.outbound,
+            isCurrent: () =>
+              runtimeRegistration.scheduler === scheduler &&
+              !scheduler.signal.aborted &&
+              (runtimeCoordinator.current === runtimeRegistration ||
+                (runtimeCoordinator.current === undefined && isCliOnlyProcess())),
             runInServiceContext: runtimeRegistration.runInServiceContext,
             logger: api.logger,
           });
