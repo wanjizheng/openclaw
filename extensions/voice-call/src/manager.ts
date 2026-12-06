@@ -342,12 +342,6 @@ export class CallManager {
     }
   }
 
-  /**
-   * Verify persisted calls with the provider before restoring.
-   * Calls without providerCallId, older than maxDurationSeconds or no longer
-   * admitted by the current inbound policy are skipped.
-   * Transient provider errors keep the call (rely on timer fallback).
-   */
   private async finalizeRestoredCall(
     call: CallRecord,
     reason: "completed" | "timeout" | "hangup-bot",
@@ -363,6 +357,12 @@ export class CallManager {
     await this.onCallEnded?.(copyCallRecord(call));
   }
 
+  /**
+   * Verify persisted calls with the provider before restoring.
+   * Calls without providerCallId, older than maxDurationSeconds or no longer
+   * admitted by the current inbound policy are skipped.
+   * Transient provider errors keep the call (rely on timer fallback).
+   */
   private async verifyRestoredCalls(
     provider: VoiceCallProvider,
     candidates: Map<CallId, CallRecord>,

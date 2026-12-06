@@ -234,6 +234,45 @@ it.each([
   },
 );
 
+it("runs terminal cleanup for an inbound call rejected on restore", async () => {
+  const storePath = createTestStorePath();
+  const call = makePersistedCall({
+    direction: "inbound",
+    from: "+15550001111",
+    providerCallId: "restored-provider",
+  });
+  await writeCallsToStore(storePath, [call]);
+  const config = normalizeVoiceCallConfig({
+    enabled: true,
+    provider: "plivo",
+    fromNumber: "+15550000000",
+    inboundPolicy: "disabled",
+  });
+  const provider = new FakeProvider();
+  const manager = registerTestManagerCleanup(new CallManager(config, storePath));
+  const prepared = vi.fn(async () => {
+    const persisted = (await loadActiveCallsFromStore(storePath)).activeCalls.get(call.callId);
+    expect(persisted?.state).toBe(call.state);
+  });
+  const ended = vi.fn(async () => {
+    expect(await getCallHistoryFromStore(storePath)).toContainEqual(
+      expect.objectContaining({ callId: call.callId, state: "hangup-bot" }),
+    );
+  });
+  manager.setBeforeCallFinalized(prepared);
+  manager.setOnCallEnded(ended);
+
+  await manager.initialize(provider, "https://example.com/voice/webhook");
+
+  expect(prepared).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ callId: call.callId, state: "hangup-bot" }),
+  );
+  expect(ended).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ callId: call.callId, state: "hangup-bot" }),
+  );
+  expect(requireSingleHangupCall(provider)).toMatchObject({ reason: "hangup-bot" });
+});
+
 it.each([
   ["removed caller", { inboundPolicy: "allowlist", allowFrom: ["+15559990000"] }, {}, false],
   ["listed caller", { inboundPolicy: "allowlist", allowFrom: ["+15550001111"] }, {}, true],

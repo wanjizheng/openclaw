@@ -1,5 +1,11 @@
 # OpenClaw custom fork changelog
 
+## 2026.12.3
+
+- Replay the 2026.12.2 custom changes onto upstream 2026.12.3.
+- Apply the current inbound policy when restoring calls. Calls rejected during restore still use the custom terminal persistence and cleanup hooks, including call reporting and cleanup recovery.
+- Retain the custom Voice Call and Discord packages, agent-scoped contacts, greeting audio, and the transactional migration and rollback checks.
+
 ## 2026.12.2
 
 This release ports the custom fork from OpenClaw 2026.10.4 to upstream 2026.12.2. The deployed core, Voice Call, and Discord packages were built from `cfc255209fc`.
