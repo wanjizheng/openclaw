@@ -1,14 +1,25 @@
 import crypto from "node:crypto";
 import { once } from "node:events";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { createTestPluginServiceScheduler } from "openclaw/plugin-sdk/plugin-test-api";
-import type { RealtimeTranscriptionProviderPlugin } from "openclaw/plugin-sdk/realtime-transcription";
+import type {
+  RealtimeTranscriptionProviderPlugin,
+  RealtimeTranscriptionSessionCreateRequest,
+} from "openclaw/plugin-sdk/realtime-transcription";
 import { WebSocket } from "openclaw/plugin-sdk/websocket-runtime";
 import { describe, expect, it, vi } from "vitest";
 import { normalizeVoiceCallConfig } from "./config.js";
 import type { CallManager } from "./manager.js";
 import { TwilioProvider } from "./providers/twilio.js";
+import type { generateVoiceResponse } from "./response-generator.js";
 import { CallRecordSchema, type NormalizedEvent } from "./types.js";
 import { VoiceCallWebhookServer } from "./webhook.js";
+
+const mocks = vi.hoisted(() => ({
+  generateVoiceResponse: vi.fn<typeof generateVoiceResponse>(),
+  createTranscription: vi.fn<(request: RealtimeTranscriptionSessionCreateRequest) => void>(),
+}));
+vi.mock("./response-generator.js", () => ({ generateVoiceResponse: mocks.generateVoiceResponse }));
 
 vi.mock("./realtime-transcription.runtime.js", () => ({
   getRealtimeTranscriptionProvider: () => undefined,
@@ -17,8 +28,14 @@ vi.mock("./realtime-transcription.runtime.js", () => ({
       id: "fixture",
       label: "Fixture",
       isConfigured: () => true,
-      createSession: (): never => {
-        throw new Error("No media start in CR admission tests");
+      createSession: (request) => {
+        mocks.createTranscription(request);
+        return {
+          connect: async () => {},
+          sendAudio: () => {},
+          close: () => {},
+          isConnected: () => true,
+        };
       },
     } satisfies RealtimeTranscriptionProviderPlugin,
   ],
@@ -32,7 +49,7 @@ function xmlUrl(xml: string, element: string, attribute: string): URL {
   return new URL(value.replaceAll("&amp;", "&"));
 }
 
-async function fixture() {
+async function fixture(crVoice?: string) {
   const auth = "synthetic-admission-token";
   const publicUrl = "https://relay.example.test/voice/webhook";
   const scheduler = createTestPluginServiceScheduler();
@@ -48,6 +65,7 @@ async function fixture() {
   const addCall = (sid: string) => {
     const call = CallRecordSchema.parse({
       callId: crypto.randomUUID(),
+      agentId: "main",
       providerCallId: sid,
       provider: "twilio",
       direction: "inbound",
@@ -61,10 +79,18 @@ async function fixture() {
     calls.set(sid, call);
     return call;
   };
-  const invalidateAutoResponse = vi.fn();
+  let currentReply: symbol | undefined;
+  const invalidateAutoResponse = vi.fn(() => {
+    currentReply = undefined;
+  });
+  const speak = vi.fn();
   const processEvent = vi.fn<CallManager["processEvent"]>(async (event: NormalizedEvent) => {
     if (event.providerCallId && !calls.has(event.providerCallId)) {
       addCall(event.providerCallId);
+    }
+    const call = event.providerCallId && calls.get(event.providerCallId);
+    if (event.type === "call.speech" && call) {
+      return { kind: "final-speech", call, transcript: event.transcript, waiterResolved: false };
     }
     return { kind: "ignored" };
   });
@@ -73,7 +99,21 @@ async function fixture() {
     getCall: (id: string) => [...calls.values()].find((call) => call.callId === id),
     processEvent,
     invalidateAutoResponse,
-    speakInitialMessage: vi.fn(),
+    speak,
+    speakInitialMessage: vi.fn(async () => {}),
+    updateCallMetadata: vi.fn(async () => {}),
+    createAutoResponseGuard: () => {
+      const reply = Symbol("reply");
+      currentReply = reply;
+      return {
+        isCurrent: () => currentReply === reply,
+        release: () => {
+          if (currentReply === reply) {
+            currentReply = undefined;
+          }
+        },
+      };
+    },
   } as unknown as CallManager;
   let current = true;
   const provider = new TwilioProvider(
@@ -83,10 +123,11 @@ async function fixture() {
       hybridMode: true,
       streamPath: "/voice/stream",
       crPath: "/voice/cr",
+      crVoice,
     },
   );
   provider.setLifecycleGuard(() => current);
-  const server = new VoiceCallWebhookServer(scheduler, config, manager, provider);
+  const server = new VoiceCallWebhookServer(scheduler, config, manager, provider, {}, {} as never);
   const local = new URL(await server.start());
   const sockets = new Set<WebSocket>();
   const signature = (url: URL, body = "") => {
@@ -165,8 +206,11 @@ async function fixture() {
     calls,
     addCall,
     manager,
+    speakInitialMessage: manager.speakInitialMessage,
     processEvent,
     provider,
+    speak,
+    socket,
     connect,
     tryUpgrade,
     rejected,
@@ -188,6 +232,85 @@ async function fixture() {
 }
 
 describe("signed CR upgrade and reconnect boundary", () => {
+  it("speaks text before the model finishes and drops the rest of an interrupted turn", async () => {
+    const voice = "fixturevoice00000000-v4_turbo";
+    const f = await fixture(voice);
+    const sid = "CA-" + crypto.randomUUID();
+    const body = new URLSearchParams({
+      CallSid: sid,
+      CallStatus: "in-progress",
+      Direction: "inbound",
+      From: "+15550000001",
+      To: "+15550000002",
+    }).toString();
+    const continueFirst = createDeferred<void>();
+    try {
+      mocks.createTranscription.mockClear();
+      mocks.generateVoiceResponse.mockReset();
+      mocks.generateVoiceResponse
+        .mockImplementationOnce(async ({ onPartialSpokenText }) => {
+          onPartialSpokenText?.("开头先播");
+          await continueFirst.promise;
+          onPartialSpokenText?.("开头先播，旧话不要再播。");
+          return { text: "开头先播，旧话不要再播。", deliveredEarly: false };
+        })
+        .mockImplementationOnce(async ({ interruptedSpeech, onPartialSpokenText }) => {
+          expect(interruptedSpeech).toBe("开头");
+          onPartialSpokenText?.("接着说");
+          return { text: "接着说，新回答。", deliveredEarly: false };
+        });
+      const response = await f.post(new URL(f.publicUrl), body);
+      expect(response.body).toContain('ttsProvider="ElevenLabs" voice="' + voice + '"');
+      const relay = await f.connect(xmlUrl(response.body, "ConversationRelay", "url"), sid);
+      const media = f.socket(xmlUrl(response.body, "Stream", "url"));
+      await once(media, "open");
+      const token = response.body.match(/<Parameter name="token" value="([^"]+)"/)?.[1];
+      expect(token).toBeDefined();
+      media.send(
+        JSON.stringify({
+          event: "start",
+          streamSid: "MZ-test",
+          start: { callSid: sid, customParameters: { token } },
+        }),
+      );
+      await vi.waitFor(() => expect(f.speakInitialMessage).toHaveBeenCalledWith(sid));
+      expect(mocks.createTranscription).toHaveBeenCalledOnce();
+      const stt = mocks.createTranscription.mock.calls[0]?.[0];
+      if (!stt) {
+        throw new Error("Missing inbound transcription session");
+      }
+      const frames: unknown[] = [];
+      relay.on("message", (data) => frames.push(JSON.parse(data.toString())));
+      stt.onTranscript("第一句话");
+      await vi.waitFor(() =>
+        expect(frames).toEqual([
+          { type: "text", token: "开头先播", last: false, interruptible: true },
+        ]),
+      );
+      relay.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "开头" }));
+      await vi.waitFor(() => expect(f.invalidateAutoResponse).toHaveBeenCalledTimes(3));
+      continueFirst.resolve();
+      stt.onTranscript("插话以后的新问题");
+      await vi.waitFor(() =>
+        expect(frames).toEqual([
+          { type: "text", token: "开头先播", last: false, interruptible: true },
+          { type: "text", token: "接着说", last: false, interruptible: true },
+          { type: "text", token: "，新回答。", last: true, interruptible: true },
+        ]),
+      );
+      expect(f.speak).not.toHaveBeenCalled();
+      expect(f.processEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "call.assistant-speech",
+          transcript: "接着说，新回答。",
+        }),
+      );
+    } finally {
+      continueFirst.resolve();
+      await f.stop();
+    }
+  });
+
   it("rejects signatures for a different scheme or query without consuming the WSS grant", async () => {
     const f = await fixture();
     const sid = `CA-${crypto.randomUUID()}`;

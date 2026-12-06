@@ -113,6 +113,10 @@ async function resolveProvider(config: VoiceCallConfig): Promise<VoiceCallProvid
           streamPath: config.streaming?.enabled ? config.streaming.streamPath : undefined,
           hybridMode: config.streaming.hybridMode,
           crPath: config.streaming.crPath,
+          crVoice:
+            typeof config.streaming.providers.twilio?.voice === "string"
+              ? config.streaming.providers.twilio.voice.trim() || undefined
+              : undefined,
           webhookSecurity: config.webhookSecurity,
         },
       );

@@ -426,6 +426,19 @@ Runtime behavior:
 - Frames with non-string audio payloads, playback-mark names, or start identifiers and tokens are discarded before dispatch. Valid base64 and base64url audio continue normally on the same stream.
 - If `streaming.provider` points at an unregistered provider, or none is registered, Voice Call logs a warning and skips media streaming instead of failing the whole plugin.
 
+### Conversation Relay playback for Twilio hybrid calls
+
+To stream automatic replies through the connected Conversation Relay socket, set
+`streaming.providers.twilio.voice` to your ElevenLabs voice ID with its Twilio
+model suffix, for example `<VOICE_ID>-v4_turbo`. Use this with the existing
+Twilio `streaming.hybridMode` and your chosen inbound transcription provider.
+Voice Call sends incremental text and handles Relay interruption reports.
+Greetings, farewell turns, and calls without an available Relay socket use the
+existing playback path. Remove `streaming.providers.twilio.voice` to restore
+MP3 playback for all new turns.
+
+See [Twilio voice configuration](https://www.twilio.com/docs/voice/conversationrelay/voice-configuration).
+
 ### Streaming provider examples
 
 <Tabs>

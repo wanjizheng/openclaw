@@ -19,6 +19,7 @@ export type HybridCrHandlerDeps = {
 export class HybridCrHandler {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   private readonly connections = new Map<string, WebSocket>();
+  private readonly interruptedSpeech = new WeakMap<WebSocket, string>();
   private closed = false;
 
   constructor(private readonly deps: HybridCrHandlerDeps) {}
@@ -38,6 +39,30 @@ export class HybridCrHandler {
 
   getConnection(sid: string): WebSocket | undefined {
     return this.connections.get(sid);
+  }
+
+  openReply(callSid: string) {
+    const ws = this.getConnection(callSid);
+    if (!ws || ws.readyState !== ws.OPEN) {
+      return undefined;
+    }
+    const interruptedSpeech = this.interruptedSpeech.get(ws);
+    this.interruptedSpeech.delete(ws);
+    return {
+      interruptedSpeech,
+      send: (token: string, last: boolean) => {
+        if (
+          this.closed ||
+          this.deps.scheduler.signal.aborted ||
+          this.getConnection(callSid) !== ws ||
+          ws.readyState !== ws.OPEN
+        ) {
+          return false;
+        }
+        ws.send(JSON.stringify({ type: "text", token, last, interruptible: true }));
+        return true;
+      },
+    };
   }
 
   close(): void {
@@ -148,6 +173,9 @@ export class HybridCrHandler {
         } else if (value.type === "interrupt") {
           const interruptedCall = currentCall();
           if (interruptedCall !== undefined) {
+            if (typeof value.utteranceUntilInterrupt === "string") {
+              this.interruptedSpeech.set(ws, value.utteranceUntilInterrupt);
+            }
             this.deps.manager.invalidateAutoResponse(interruptedCall);
           }
         }

@@ -163,6 +163,33 @@ async function runStreamingScenario(
   return { result, onEarlyText };
 }
 
+it("streams only decoded spoken prefixes and adds the carrier-confirmed interrupted text", async () => {
+  const { runtime, runEmbeddedAgent } = createAgentRuntime([]);
+  const onPartialSpokenText = vi.fn();
+  runEmbeddedAgent.mockImplementationOnce(async (args) => {
+    for (const payload of [
+      { text: "private scratch text" },
+      { text: '{"spoken":"你好', isReasoning: true },
+      { text: '{"spoken":"你好' },
+      { text: '{"spoken":"你好\\u4' },
+      { text: '{"spoken":"你好\\u4e16界。[' },
+    ]) {
+      await args.onPartialReply?.(payload);
+    }
+    return agentResult("你好世界。");
+  });
+  const { result } = await runGenerateVoiceResponse([], {
+    runtime,
+    onPartialSpokenText,
+    interruptedSpeech: "你听到的这部分",
+  });
+  expect(onPartialSpokenText.mock.calls).toEqual([["你好"], ["你好"], ["你好世界。"]]);
+  expect(result.text).toBe("你好世界。");
+  const args = requireEmbeddedAgentArgs(runEmbeddedAgent);
+  expect(args.prompt).toContain('"你听到的这部分"');
+  expect(args.transcriptPrompt).toBe("hello there");
+});
+
 async function generated(params: Partial<VoiceResponseParams> = {}, entry?: TestSessionEntry) {
   const { runtime, runEmbeddedAgent, sessionStore } = createAgentRuntime([
     spoken("Safe response."),

@@ -19,11 +19,7 @@ import {
   sendHttpRequestRejection,
 } from "../api.js";
 import type { OpenClawPluginApi } from "../api.js";
-import {
-  resolveVoiceCallEffectiveConfig,
-  resolveVoiceCallNumberRouteKeyForCall,
-  type VoiceCallConfig,
-} from "./config.js";
+import type { VoiceCallConfig } from "./config.js";
 import { getHeader } from "./http-headers.js";
 import type { CallManager } from "./manager.js";
 import type { MediaStreamConfig } from "./media-stream.js";
@@ -31,9 +27,9 @@ import { MediaStreamHandler } from "./media-stream.js";
 import type { VoiceCallProvider } from "./providers/base.js";
 import type { TwilioProvider } from "./providers/twilio.js";
 import { normalizeProxyIp, resolveForwardedClientIp } from "./proxy-ip.js";
-import { resolveCallAgentId } from "./resolve-call-agent-id.js";
 import type { CallRecord, NormalizedEvent, WebhookContext } from "./types.js";
 import type { WebhookResponsePayload } from "./webhook.types.js";
+import { handleAutomaticVoiceResponse } from "./webhook/automatic-response.js";
 import { HybridTwilioWebhook } from "./webhook/hybrid-twilio.js";
 import type { RealtimeCallHandler } from "./webhook/realtime-handler.js";
 import {
@@ -48,13 +44,8 @@ import { appendRecentTalkEventMetadata } from "./webhook/talk-event-metadata.js"
 const MAX_WEBHOOK_BODY_BYTES = WEBHOOK_BODY_READ_DEFAULTS.preAuth.maxBytes;
 const WEBHOOK_BODY_TIMEOUT_MS = WEBHOOK_BODY_READ_DEFAULTS.preAuth.timeoutMs;
 const MISSING_REMOTE_ADDRESS_IN_FLIGHT_KEY = "__voice_call_no_remote__";
-
 const loadRealtimeTranscriptionRuntime = createLazyRuntimeModule(
   () => import("./realtime-transcription.runtime.js"),
-);
-
-const loadResponseGeneratorModule = createLazyRuntimeModule(
-  () => import("./response-generator.js"),
 );
 
 function buildRequestUrl(requestUrl: string | undefined): URL {
@@ -824,75 +815,17 @@ export class VoiceCallWebhookServer {
     return false;
   }
 
-  private async handleInboundResponse(callId: string, userMessage: string): Promise<void> {
-    this.logger.info(`Auto-responding to inbound call ${callId} chars=${userMessage.length}`);
-
-    const call = this.manager.getCall(callId);
-    if (!call) {
-      this.logger.warn(`Call ${callId} not found for auto-response`);
-      return;
-    }
-
-    if (!this.coreConfig || !this.agentRuntime) {
-      this.logger.warn("Core config or agent runtime missing; skipping auto-response");
-      return;
-    }
-
-    const response = this.manager.createAutoResponseGuard(call);
-    let delivered = false;
-    const speakResponse = async (text: string): Promise<boolean> => {
-      this.logger.info(`AI response queued ${callId} chars=${text.length}`);
-      const marker = /\[END_CALL\]/i.test(text);
-      const farewell =
-        /(拜拜|拜啦|掰掰|白白|再见|\bbye\b|goodbye|see\s*you|先这样|没事了|挂了|挂啦|挂了吧|mua)/i;
-      const endCall =
-        this.config.streaming.hybridMode &&
-        (marker || (farewell.test(userMessage) && farewell.test(text)));
-      const result = await this.manager.speak(callId, text.replace(/\[END_CALL\]/gi, "").trim(), {
-        ...(endCall ? { endCall: true } : {}),
-        listenAfterPlayback: !endCall,
-        isCurrent: response.isCurrent,
-      });
-      delivered ||= result.success;
-      return result.success;
-    };
-    try {
-      const { generateVoiceResponse } = await loadResponseGeneratorModule();
-      if (!response.isCurrent()) {
-        return;
-      }
-      const numberRouteKey = resolveVoiceCallNumberRouteKeyForCall(call);
-      const effectiveConfig = resolveVoiceCallEffectiveConfig(this.config, numberRouteKey).config;
-
-      const result = await generateVoiceResponse({
-        voiceConfig: effectiveConfig,
-        coreConfig: this.coreConfig,
-        agentRuntime: this.agentRuntime,
-        callId,
-        sessionKey: call.sessionKey,
-        from: call.direction === "inbound" ? call.from : call.to,
-        senderIsOwner: call.direction === "inbound" ? false : undefined,
-        agentId: resolveCallAgentId(call),
-        transcript: call.transcript,
-        userMessage,
-        onEarlyText: speakResponse,
-      });
-
-      if (result.error) {
-        throw new Error(result.error);
-      }
-
-      if (result.text && !result.deliveredEarly) {
-        await speakResponse(result.text);
-      }
-    } catch (err) {
-      this.logger.error(`Auto-response error: ${String(err)}`);
-      if (!delivered) {
-        await speakResponse("Sorry, I hit a problem working out a response. Please try again.");
-      }
-    } finally {
-      response.release();
-    }
+  private handleInboundResponse(callId: string, userMessage: string): Promise<void> {
+    return handleAutomaticVoiceResponse({
+      manager: this.manager,
+      config: this.config,
+      coreConfig: this.coreConfig,
+      agentRuntime: this.agentRuntime,
+      logger: this.logger,
+      hybridTwilio: this.hybridTwilio,
+      callId,
+      userMessage,
+    });
   }
 }
 /* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

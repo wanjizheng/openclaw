@@ -40,6 +40,7 @@ import {
 export interface TwilioProviderOptions {
   hybridMode?: boolean;
   crPath?: string;
+  crVoice?: string;
   /** Allow ngrok free tier compatibility mode (loopback only, less secure) */
   allowNgrokFreeTierLoopbackBypass?: boolean;
   /** Override public URL for signature verification */
@@ -96,7 +97,7 @@ export class TwilioProvider implements VoiceCallProvider {
   private playbackMarkSequence = 0;
   private hybridQueue: HybridPlayQueue | null = null;
   private isCurrentOwner: () => boolean = () => true;
-  readonly hybridCr = new HybridCrAdmission(() => this.isCurrentOwner());
+  readonly hybridCr: HybridCrAdmission;
   setLifecycleGuard(guard: () => boolean): void {
     this.isCurrentOwner = guard;
   }
@@ -142,6 +143,7 @@ export class TwilioProvider implements VoiceCallProvider {
     this.apiRequest = api.request;
     this.getCallStatus = api.getCallStatus;
     this.options = options;
+    this.hybridCr = new HybridCrAdmission(() => this.isCurrentOwner(), undefined, options.crVoice);
 
     this.currentPublicUrl = options.publicUrl || null;
   }

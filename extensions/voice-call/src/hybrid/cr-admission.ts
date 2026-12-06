@@ -25,6 +25,7 @@ export class HybridCrAdmission {
   constructor(
     private readonly isCurrentOwner: () => boolean,
     private readonly now: () => number = () => performance.now(),
+    readonly voice?: string,
   ) {}
 
   bind(resolveCall: (sid: string) => CallRecord | undefined): void {
@@ -82,7 +83,11 @@ export class HybridCrAdmission {
     }
     wsUrl.searchParams.set("crToken", admission.token);
     actionUrl.searchParams.set("crAction", admission.token);
-    return { wsUrl: wsUrl.toString(), actionUrl: actionUrl.toString() };
+    return {
+      wsUrl: wsUrl.toString(),
+      actionUrl: actionUrl.toString(),
+      ...(this.voice ? { voice: this.voice } : {}),
+    };
   }
 
   private exact(url: URL, tokenKey: "crToken" | "crAction"): CrAdmission | undefined {
